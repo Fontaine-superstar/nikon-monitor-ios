@@ -1,0 +1,422 @@
+import SwiftUI
+
+// Landscape-only UI rebuilt from "Nikon monitor UI设计规范.pdf" + 画板 1.png (812 × 375 pt artboard),
+// then iterated with the p1 / p2 reference screenshots:
+//
+//   • top info bar + the five bottom info tiles sit on native iOS 26 Liquid Glass (`.glassEffect`)
+//     with the hand-built frosted fallback for older systems;
+//   • right-rail quick menus open as a p1-style full-height translucent popup column docked to the
+//     trailing edge of the preview (big centred rows, dark pill = current choice, blue = on);
+//   • the LUT menu uses the p2 layout (name column + filmstrip thumbnail column).
+
+/// Glass surfaces / tokens for the landscape spec.
+enum MonitorGlass {
+    static var reduceTransparency: Bool { UIAccessibility.isReduceTransparencyEnabled }
+    static var baseOpacity: Double { reduceTransparency ? 0.92 : 0.62 }
+
+    /// Cyan accent (scopes, selected rail items, LUT tiles).
+    static var cyan: Color { Color(hex: 0x00FFF6) }
+    /// Red accent (REC key, recording state).
+    static var red: Color { Color(hex: 0xFF0000) }
+    /// Rail glass (deep black-violet like the artboard's purple block, tuned to a neutral dark).
+    static var rail: Color { Color(hex: 0x121216) }
+
+    static var railSurface: Color { rail.opacity(reduceTransparency ? 0.98 : 0.86) }
+    static var chipSurface: Color { Color.black.opacity(reduceTransparency ? 0.92 : 0.66) }
+    static var border: Color { Color.white.opacity(0.10) }
+    /// Blue "on" block sampled from the p1 / p2 popups (#3198FC).
+    static var popupBlue: Color { Color(red: 49.0 / 255, green: 152.0 / 255, blue: 252.0 / 255) }
+
+    /// Left rail width; the right tool rail is wider to fit the round 录制/拍摄 key.
+    static let railWidth: CGFloat = 54
+    static let rightRailWidth: CGFloat = 76
+    /// p1 popup column width (docked at the right edge of the preview, left of the right rail).
+    static let popupWidth: CGFloat = 122
+}
+
+extension Color {
+    /// Linear blend in sRGB space (cheap and good enough for glass tints).
+    func blended(with other: Color, amount: Double) -> Color {
+        let a = UIColor(self).cgColor.components ?? [0, 0, 0, 1]
+        let b = UIColor(other).cgColor.components ?? [0, 0, 0, 1]
+        func comp(_ c: [CGFloat], _ i: Int) -> CGFloat { i < c.count ? c[i] : (i == 3 ? 1 : 0) }
+        return Color(red: Double(comp(a, 0) * (1 - amount) + comp(b, 0) * amount),
+                     green: Double(comp(a, 1) * (1 - amount) + comp(b, 1) * amount),
+                     blue: Double(comp(a, 2) * (1 - amount) + comp(b, 2) * amount),
+                     opacity: Double(comp(a, 3) * (1 - amount) + comp(b, 3) * amount))
+    }
+}
+
+/// Left rail page key: 画面 = live monitor, 媒体 = card media browser, 设置 = app settings.
+enum MonitorPage: String, CaseIterable, Identifiable {
+    case picture, media, settings
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .picture: return "画面"
+        case .media: return "媒体"
+        case .settings: return "设置"
+        }
+    }
+    /// SF Symbol drawn above the small caption in the left rail.
+    var icon: String {
+        switch self {
+        case .picture: return "camera.viewfinder"
+        case .media: return "photo.on.rectangle"
+        case .settings: return "gearshape"
+        }
+    }
+}
+
+/// One readout cell of the top bar: small label above a large value in a **fixed-width** frame so
+/// changing digits (focal length, shutter, aperture, ISO, WB, picture control…) never shift the
+/// neighbouring cells. `selected` highlights the cell in p1 blue while its edit popup is open.
+struct TopBarCell: View {
+    let label: String
+    let value: String
+    var field: CameraReadout?
+    var width: CGFloat = 40
+    var selected = false
+    var dimmed = false
+    let onTap: (CameraReadout?) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: -1) {
+            Text(label)
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundColor(selected ? Color.white.opacity(0.88) : Color.white.opacity(0.68))
+                .lineLimit(1).minimumScaleFactor(0.7)
+            Text(value)
+                .font(.system(size: 15, weight: .bold, design: .rounded)).monospacedDigit()
+                .foregroundColor(selected ? .white : (dimmed ? Color.white.opacity(0.38) : .white))
+                .lineLimit(1).minimumScaleFactor(0.5)
+        }
+        .padding(.horizontal, 4).padding(.vertical, 3)
+        .frame(width: width, height: 36, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(selected ? MonitorGlass.popupBlue : (field != nil ? Color.white.opacity(0.001) : Color.clear))
+        )
+        .contentShape(Rectangle())
+        .onTapGesture { onTap(field) }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(label) \(value)")
+        .accessibilityAddTraits(field == nil ? [] : .isButton)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+/// Rail tab (left and right rails): graphic icon above a small caption, matching the p2 rail style.
+/// `compact` tightens the tile for the right rail's seven slots; `large` enlarges the left rail.
+struct RailTab: View {
+    let title: String
+    let icon: String
+    let active: Bool
+    var compact = false
+    /// Enlarged right-rail tier: bigger icon tile and caption than `compact`, a step below `large`.
+    var medium = false
+    /// Uniform scale for the right-rail tier (≤ 1), derived from the screen height so six items
+    /// plus the centred shutter key always fit: tile / caption / gap all shrink together.
+    var mediumScale: CGFloat = 1
+    var large = false
+    var width: CGFloat? = nil
+    let action: () -> Void
+
+    /// Total height of a right-rail item (icon tile + gap + caption) at `medium` size.
+    static var mediumItemHeight: CGFloat { 38 + 0.5 + 13 }
+
+    var body: some View {
+        let k = mediumScale
+        let iconSize: CGFloat = compact ? 16 : (medium ? 22 * k : (large ? 23 : 18))
+        let tileW: CGFloat = compact ? 34 : (medium ? 46 * k : (large ? 46 : 38))
+        let tileH: CGFloat = compact ? 26 : (medium ? 38 * k : (large ? 40 : 32))
+        let corner: CGFloat = compact ? 8 : (medium ? 11 * k : (large ? 12 : 10))
+        let gap: CGFloat = compact ? 2 : (medium ? 0.5 : (large ? 5 : 4))
+        let capSize: CGFloat = compact ? 8.5 : (medium ? 10.5 * k : (large ? 10.5 : 9))
+        let boxW: CGFloat = width ?? (compact ? 46 : (medium ? 62 : (large ? 50 : 46)))
+        Button(action: action) {
+            VStack(spacing: gap) {
+                Image(systemName: icon)
+                    .font(.system(size: iconSize, weight: .semibold))
+                    .foregroundColor(active ? MonitorGlass.cyan : Color.white.opacity(0.88))
+                    .frame(width: tileW, height: tileH)
+                    .background(RoundedRectangle(cornerRadius: corner, style: .continuous)
+                        .fill(active ? MonitorGlass.cyan.opacity(0.16) : Color.clear))
+                    .overlay(RoundedRectangle(cornerRadius: corner, style: .continuous)
+                        .stroke(active ? MonitorGlass.cyan.opacity(0.6) : Color.clear, lineWidth: 1))
+                Text(title)
+                    .font(.system(size: capSize, weight: .semibold))
+                    .foregroundColor(active ? MonitorGlass.cyan : Color.white.opacity(0.78))
+                    .lineLimit(1).minimumScaleFactor(0.75)
+            }
+            .frame(width: boxW)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(active ? .isSelected : [])
+    }
+}
+
+/// Left rail shared by all three pages: 画面 / 连拍 / 媒体 / 设置 — enlarged icon-over-caption tabs
+/// evenly distributed in four equal bands over the rail height. 连拍 opens the drive-mode popup.
+struct LeftRailTabs: View {
+    @Binding var page: MonitorPage
+    let driveActive: Bool
+    var onReselect: (() -> Void)? = nil
+    let onDrive: () -> Void
+
+    private enum Slot: Identifiable {
+        case page(MonitorPage)
+        case drive
+        var id: String {
+            switch self {
+            case .page(let p): return p.id
+            case .drive: return "drive"
+            }
+        }
+    }
+
+    private let slots: [Slot] = [.page(.picture), .drive, .page(.media), .page(.settings)]
+
+    var body: some View {
+        GeometryReader { proxy in
+            let w = proxy.size.width
+            let h = proxy.size.height
+            ZStack {
+                ForEach(Array(slots.enumerated()), id: \.element.id) { index, slot in
+                    let y = h * (CGFloat(index) + 0.5) / CGFloat(slots.count)
+                    switch slot {
+                    case .page(let p):
+                        RailTab(title: p.title, icon: p.icon, active: p == page, large: true, width: 50) {
+                            if p == page {
+                                // Tapping the active 画面 tab again hides / shows the on-screen info.
+                                onReselect?()
+                            } else {
+                                page = p
+                            }
+                        }
+                        .position(x: w / 2, y: y)
+                    case .drive:
+                        RailTab(title: "连拍", icon: "rectangle.stack", active: driveActive, large: true, width: 50, action: onDrive)
+                            .position(x: w / 2, y: y)
+                    }
+                }
+            }
+        }
+        .frame(width: MonitorGlass.railWidth)
+        .background(MonitorGlass.railSurface.ignoresSafeArea())
+        .overlay(alignment: .trailing) { Rectangle().fill(MonitorGlass.border).frame(width: 1).ignoresSafeArea() }
+        // Distribute over the full screen height (not just the safe-area height) so 画面 / 连拍 /
+        // 媒体 / 设置 sit at 12.5 % / 37.5 % / 62.5 % / 87.5 % with equal top and bottom margins.
+        .ignoresSafeArea(.container, edges: .vertical)
+    }
+}
+
+/// Vertical alpha mask that fades scrolling / dial content out smoothly near the top and bottom
+/// edges (instead of clipping text abruptly when it leaves the visible band).
+struct VerticalFadeMask: View {
+    var top: CGFloat = 26
+    var bottom: CGFloat = 26
+
+    var body: some View {
+        GeometryReader { proxy in
+            let h = max(1, proxy.size.height)
+            let t = min(0.45, top / h)
+            let b = min(0.45, bottom / h)
+            LinearGradient(stops: [
+                .init(color: .clear, location: 0),
+                .init(color: .black, location: t),
+                .init(color: .black, location: 1 - b),
+                .init(color: .clear, location: 1)
+            ], startPoint: .top, endPoint: .bottom)
+        }
+    }
+}
+
+// MARK: - Liquid Glass
+
+/// Native iOS 26 Liquid Glass (`.glassEffect`) with the hand-built frosted fallback on older iOS.
+extension View {
+    /// `tint == nil` → fully transparent iOS 26 `.clear` glass (no base colour); a tint switches to
+    /// `.regular` glass with that tint. Pre-iOS 26 falls back to a hairline rim when untinted.
+    @ViewBuilder
+    func liquidGlass(tint: Color? = nil, cornerRadius: CGFloat = 14, interactive: Bool = false) -> some View {
+        if #available(iOS 26.0, *) {
+            let glass: Glass = {
+                var g: Glass = tint == nil ? .clear : .regular
+                if let tint { g = g.tint(tint) }
+                if interactive { g = g.interactive() }
+                return g
+            }()
+            self.glassEffect(glass, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        } else if let tint {
+            self.background(LiquidGlassBackground(tint: tint, cornerRadius: cornerRadius))
+        } else {
+            self.background(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(LinearGradient(colors: [Color.white.opacity(0.45), Color.white.opacity(0.10)],
+                                                 startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 1)
+            )
+        }
+    }
+}
+
+/// Fallback glass backdrop for iOS < 26: frosted blur + tint + specular sheen + hairline rim.
+struct LiquidGlassBackground: View {
+    var tint: Color = Color(white: 0.5).opacity(0.25)
+    var cornerRadius: CGFloat = 14
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .fill(.ultraThinMaterial)
+                .environment(\.colorScheme, .light)
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .fill(tint)
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .fill(LinearGradient(colors: [Color.white.opacity(0.36), Color.white.opacity(0.02)],
+                                     startPoint: .top, endPoint: .bottom))
+        }
+        .compositingGroup()
+        .overlay(
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .stroke(LinearGradient(colors: [Color.white.opacity(0.70), Color.white.opacity(0.12)],
+                                       startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 1)
+        )
+        .shadow(color: Color.black.opacity(0.20), radius: 5, y: 2)
+    }
+}
+
+// MARK: - p1-style popup
+
+/// p1-style full-height translucent popup column docked to the trailing edge of the preview area
+/// (left of the right rail). Rows are large centred captions stacked vertically; tap outside or the
+/// highlighted rail item to close.
+struct RightPopupPanel<Content: View>: View {
+    let title: String
+    let width: CGFloat
+    let onClose: () -> Void
+    @ViewBuilder let content: Content
+
+    init(title: String, width: CGFloat = MonitorGlass.popupWidth, onClose: @escaping () -> Void,
+         @ViewBuilder content: () -> Content) {
+        self.title = title
+        self.width = width
+        self.onClose = onClose
+        self.content = content()
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Text(title)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(.white.opacity(0.66))
+                .frame(maxWidth: .infinity)
+                .frame(height: 28)
+            Rectangle().fill(Color.white.opacity(0.10)).frame(height: 1)
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(spacing: 2) { content }
+                    .padding(.horizontal, 6)
+                    .padding(.top, 8)
+                    .padding(.bottom, 12)
+                    .frame(maxWidth: .infinity)
+            }
+            .mask(VerticalFadeMask(top: 16, bottom: 16))
+        }
+        .frame(width: width)
+        .frame(maxHeight: .infinity)
+        .background(PopupBackdrop())
+        .overlay(alignment: .leading) { Rectangle().fill(Color.white.opacity(0.14)).frame(width: 1) }
+        .contentShape(Rectangle())
+        .environment(\.colorScheme, .dark)
+        .accessibilityAddTraits(.isModal)
+    }
+}
+
+/// Frosted dark column behind a p1 popup: blurred image + a 42 % black veil.
+struct PopupBackdrop: View {
+    var body: some View {
+        ZStack {
+            Rectangle().fill(.ultraThinMaterial).environment(\.colorScheme, .dark)
+            Rectangle().fill(Color.black.opacity(0.42))
+        }
+    }
+}
+
+/// One p1 popup row: centred caption with an optional small value. `selected` draws the dark pill
+/// used for the current choice (p1 "关" / p2 "Nature"); `on` draws the blue block for an enabled
+/// toggle (p2 "开").
+struct PopupOptionRow: View {
+    let title: String
+    var detail: String? = nil
+    var selected = false
+    var on = false
+    var enabled = true
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Text(title)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundColor(enabled ? .white : .white.opacity(0.35))
+                    .lineLimit(1).minimumScaleFactor(0.7)
+                if let detail {
+                    Text(detail)
+                        .font(.system(size: 11, weight: .semibold)).monospacedDigit()
+                        .foregroundColor(enabled ? (on ? .white.opacity(0.92) : .white.opacity(0.68)) : .white.opacity(0.3))
+                        .lineLimit(1).minimumScaleFactor(0.7)
+                }
+            }
+            .padding(.horizontal, 5)
+            .frame(maxWidth: .infinity)
+            .frame(height: 42)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(on ? MonitorGlass.popupBlue : (selected ? Color.black.opacity(0.55) : Color.clear))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(selected && !on ? Color.white.opacity(0.22) : Color.clear, lineWidth: 1)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .accessibilityLabel(detail.map { "\(title) \($0)" } ?? title)
+        .accessibilityAddTraits((selected || on) ? .isSelected : [])
+    }
+}
+
+/// Slider row inside a p1 popup (峰值强度 / 斑马阈值).
+struct PopupSliderRow: View {
+    let title: String
+    let value: Double
+    let range: ClosedRange<Double>
+    var step: Double = 1
+    let valueText: String
+    let onChange: (Double) -> Void
+    let onCommit: () -> Void
+
+    var body: some View {
+        VStack(spacing: 1) {
+            HStack(spacing: 4) {
+                Text(title)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundColor(.white)
+                    .lineLimit(1).minimumScaleFactor(0.75)
+                Text(valueText)
+                    .font(.system(size: 11, weight: .semibold)).monospacedDigit()
+                    .foregroundColor(.white.opacity(0.72))
+            }
+            Slider(value: Binding(get: { value }, set: { onChange($0) }), in: range, step: step) { editing in
+                if !editing { onCommit() }
+            }
+            .tint(MonitorGlass.popupBlue)
+            .controlSize(.small)
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 4)
+    }
+}

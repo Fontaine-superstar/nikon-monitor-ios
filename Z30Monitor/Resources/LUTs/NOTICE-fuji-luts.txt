@@ -1,0 +1,6 @@
+Three unmodified sRGB 3D LUTs by abpy, from FujifilmCameraProfiles.
+https://github.com/abpy/FujifilmCameraProfiles/tree/master/provia%20conversion%20luts
+Original files: Provia to Classic Neg sRGB.cube, Provia to Nostalgic Neg sRGB.cube, Provia to Bleach Bypass sRGB.cube.
+Only the packaged filenames were shortened.
+Licensed under Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International.
+https://creativecommons.org/licenses/by-nc-sa/4.0/

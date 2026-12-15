@@ -1,0 +1,27 @@
+Sixteen unmodified sRGB 3D .cube LUTs sourced from YahiaAngelo/Film-Luts (G'MIC Film LUTs Collection):
+https://github.com/YahiaAngelo/Film-Luts
+
+Repository wrapper & distribution license: MIT License (Copyright (c) 2024 Yahia).
+Underlying HaldCLUT film simulation tables originate from open-source RawTherapee / G'MIC / Pat David community contributions (CC BY-SA 4.0):
+https://rawpedia.rawtherapee.com/Film_Simulation
+https://creativecommons.org/licenses/by-sa/4.0/
+
+Included files:
+- fuji_xtrans_iii_classic_chrome.cube
+- fuji_xtrans_iii_pro_neg_hi.cube
+- fuji_xtrans_iii_velvia.cube
+- fuji_xtrans_iii_provia.cube
+- fuji_xtrans_iii_acros.cube
+- fuji_xtrans_iii_acros+r.cube
+- kodak_portra_400.cube
+- kodak_portra_160.cube
+- kodak_portra_800.cube
+- fuji_400h.cube
+- fuji_superia_400.cube
+- agfa_vista_200.cube
+- kodak_kodachrome_64.cube
+- kodak_ektachrome_100_vs.cube
+- kodak_2383_constlmap.cube
+- ilford_hp_5_plus_400.cube
+
+Film and camera names are trademarks of their respective owners and are used descriptively for simulation presets.

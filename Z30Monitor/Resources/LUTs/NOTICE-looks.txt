@@ -1,0 +1,21 @@
+OpenShot / Fresh LUTs Rec.709 CC0 collection:
+https://github.com/OpenShot/openshot-qt/blob/develop/src/colors/AUTHORS.md
+
+- emerald_film.cube — cinematic green by pushpak dsilva (CC0) https://freshluts.com/luts/276
+- teal_punch.cube — TEAL LOOK FOR REC 709 V2 by tjtop (CC0) https://freshluts.com/luts/285
+- photo_contrast.cube — Nikon Z6 contrast based by Joas Fickenscher (CC0) https://freshluts.com/luts/359
+- vintage_400_film.cube — M.Fahri Photo - 400h by M.Fahri (CC0) https://freshluts.com/luts/1660
+- sunset_orange.cube — Relatives by Alexander Barrels (CC0) https://freshluts.com/luts/274
+- night_glow.cube — Night Glow by maisayantan (CC0) https://freshluts.com/luts/357
+- golden_years_film.cube — Golden Years by jackofalltrades (CC0) https://freshluts.com/luts/1015
+- color_pop.cube — Colorful 0209 by Alex Jordan (CC0) https://freshluts.com/luts/11
+- cool_cinema.cube — CINEMA 2 by Andy (CC0) https://freshluts.com/luts/218
+
+Original SDR creative LUTs crafted for Z30Monitor (not official manufacturer LUTs):
+- warm-portrait.cube, clear-landscape.cube (Canon-inspired SDR looks)
+- astia-style.cube, pro-neg-std-style.cube, eterna-style.cube (Fujifilm-inspired SDR looks)
+- l-classic-neo-style.cube, l-mono-d.cube (Panasonic LUMIX-inspired SDR looks)
+- gr-negative-style.cube, gr-positive-style.cube, gr-hi-contrast-bw.cube (Ricoh GR-inspired SDR looks)
+- soft-skin.cube, cool-skin.cube, peach-skin.cube (Portrait fair-skin SDR looks with neutral gray/black/white preservation)
+- japanese-airy.cube (Fresh airy cyan-tone SDR look)
+- leica-classic.cube (Sculptural rich-contrast Leica-inspired SDR look)

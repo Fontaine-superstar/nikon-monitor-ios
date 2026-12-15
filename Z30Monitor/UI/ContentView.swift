@@ -1,0 +1,421 @@
+import SwiftUI
+import MetalKit
+import Photos
+import UniformTypeIdentifiers
+
+/// Root screen — landscape only, rebuilt from "Nikon monitor UI设计规范" + 画板 1.
+/// Three pages behind the left rail: 画面 (live monitor), 媒体 (card browser), 设置 (app settings).
+struct ContentView: View {
+    @EnvironmentObject var model: MonitorModel
+    @Environment(\.scenePhase) private var scenePhase
+    @ObservedObject private var orientation = OrientationManager.shared
+    @StateObject private var mic = MicrophoneMeter()
+    @StateBox private var renderer: MonitorRenderer?
+    @StateBox private var page: MonitorPage = .picture
+    @StateBox private var pickingLut = false
+    @StateBox private var showDiagnostics = false
+    @StateBox private var showReadings = false
+    @StateBox private var showHelp = false
+    @StateBox private var confirmDisconnect = false
+    @StateBox private var confirmRemote = false
+    @StateBox private var confirmProtection = false
+
+    var body: some View {
+        ZStack {
+            MonitorUI.bg.ignoresSafeArea()
+            // The live page stays in the hierarchy while 媒体 / 设置 is shown (hidden) so the
+            // single Metal view keeps rendering and no second MTKView is created per page.
+            ZStack {
+                LandscapeMonitorView(mic: mic, page: $page, renderer: renderer)
+                    .opacity(page == .picture ? 1 : 0)
+                    .allowsHitTesting(page == .picture)
+                if page != .picture {
+                    HStack(spacing: 0) {
+                        pageRail
+                        switch page {
+                        case .media: LandscapeMediaView()
+                        case .settings: settingsEnvironment(SettingsPage(page: $page))
+                        case .picture: EmptyView()
+                        }
+                    }
+                    .background(MonitorUI.bg.ignoresSafeArea())
+                    .transition(.opacity)
+                    .zIndex(5)
+                }
+            }
+            alerts
+        }
+        .animation(.easeInOut(duration: 0.2), value: page)
+        .background(MonitorUI.bg.ignoresSafeArea())
+        .preferredColorScheme(.dark)
+        .onAppear {
+            model.appWillEnterForeground()
+            let logModel = model
+            mic.logHandler = { [weak logModel] text in
+                DispatchQueue.main.async { logModel?.log.add(text) }
+            }
+            updateMicrophone()
+            orientation.logHandler = { [weak logModel] text in
+                DispatchQueue.main.async { logModel?.log.add(text) }
+            }
+            // The landscape spec is the only layout: lock the interface to landscape on launch.
+            if orientation.mode != .landscape { orientation.set(.landscape) } else { DispatchQueue.main.async { orientation.apply() } }
+            if renderer == nil {
+                let v = MTKView(frame: .zero, device: MonitorRenderer.device)
+                if let r = MonitorRenderer(view: v) { renderer = r; model.renderer = r }
+                else { model.log.add("Metal 渲染器初始化失败：着色器编译或 GPU 不可用") }
+            }
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase == .background { model.appDidEnterBackground(); MotionLevelFeed.stop() }
+            else { model.appWillEnterForeground(); MotionLevelFeed.start() }
+            updateMicrophone()
+        }
+        .onChange(of: model.videoMode) { _ in updateMicrophone() }
+        .onChange(of: page) { _ in updateMicrophone() }
+        .fileImporter(isPresented: $pickingLut, allowedContentTypes: [.data], allowsMultipleSelection: false) { result in
+            model.pickingDocument = false
+            if case .success(let urls) = result, let url = urls.first { model.importLut(from: url) }
+        }
+        .sheet(isPresented: $showDiagnostics) { DiagnosticsSheet().environmentObject(model) }
+    }
+
+    /// Environment actions for the inline 设置 page (same actions the settings sheet receives).
+    private func settingsEnvironment<V: View>(_ view: V) -> some View {
+        view
+            .environment(\.openDiagnostics, { showDiagnostics = true })
+            .environment(\.openHelp, { showHelp = true })
+            .environment(\.openReadings, { showReadings = true })
+            .environment(\.askDisconnect, { confirmDisconnect = true })
+            .environment(\.askRemote, { confirmRemote = true })
+    }
+
+    /// Standalone left rail for the 媒体 / 设置 pages (identical slots to the 画面 page):
+    /// 画面 / 连拍 / 媒体 / 设置, enlarged and evenly distributed. 连拍 jumps back to 画面 and opens
+    /// the drive-mode popup.
+    private var pageRail: some View {
+        LeftRailTabs(page: $page, driveActive: model.editingField == .release) {
+            if page != .picture { page = .picture }
+            if model.editingField == .release {
+                model.closeExposure()
+            } else {
+                model.loadProperty(.release)
+            }
+        }
+    }
+
+    /// Starts / stops the iPhone mic meter while the picture page is on screen and the app is
+    /// active (the camera body exposes no microphone level over PTP, so both modes use the phone).
+    private func updateMicrophone() {
+        mic.setActive(scenePhase == .active && page == .picture)
+    }
+
+    // MARK: - Alerts & menus (split into small builders so type-checking stays tractable)
+
+    @ViewBuilder private var alerts: some View {
+        disconnectAlert
+        remoteAlert
+        protectionAlert
+        cameraAlert
+        helpSheet
+        readingsSheet
+    }
+
+    private var disconnectAlert: some View {
+        EmptyView().alert("断开手机监看？", isPresented: $confirmDisconnect) {
+            Button("返回", role: .cancel) {}
+            Button("断开", role: .destructive) {
+                model.userDisconnect()
+            }
+        } message: { Text("不会发送停止录像指令。若机身正在录像，请在相机上确认录制和保存状态。") }
+    }
+
+    private var remoteAlert: some View {
+        EmptyView().alert("远程控制监看", isPresented: $confirmRemote) {
+            Button("返回", role: .cancel) {}
+            Button("开启") { model.startMonitoring(remoteControl: true) }
+        } message: { Text("此模式用于普通监看无法出画时。连接期间机身快门可能不可用。") }
+    }
+
+    private var protectionAlert: some View {
+        EmptyView().alert("保护速传", isPresented: $confirmProtection) {
+            Button("返回", role: .cancel) {}
+            Button("开始监听") { model.startProtection() }
+        } message: { Text("开启后暂停手机监看并扫描存储卡。等待提示“正在监听保护操作”，再到相机回放中按 A（保护）键。手机将接收新设为保护的照片和视频原件。") }
+    }
+
+    private var cameraAlert: some View {
+        EmptyView().alert("相机提示", isPresented: Binding(get: { model.alert != nil }, set: { if !$0 { model.alert = nil } })) {
+            Button("知道了") { model.alert = nil }
+        } message: { Text(model.alert?.message ?? "") }
+    }
+
+    private var helpSheet: some View {
+        EmptyView().sheet(isPresented: $showHelp) {
+            NavigationStack {
+                ScrollView { Text(MonitorModel.helpText).font(.system(size: 13)).foregroundColor(MonitorUI.text).padding(16) }
+                    .navigationTitle("连接 Z30").navigationBarTitleDisplayMode(.inline)
+                    .toolbar { ToolbarItem(placement: .confirmationAction) { Button("知道了") { showHelp = false } } }
+            }.preferredColorScheme(.dark)
+        }
+    }
+
+    private var readingsSheet: some View {
+        EmptyView().sheet(isPresented: $showReadings) {
+            ReadingsSheet().environmentObject(model)
+        }
+    }
+
+}
+
+/// "查看全部参数读数" list (CameraHud.details()).
+struct ReadingsSheet: View {
+    @EnvironmentObject var model: MonitorModel
+    @Environment(\.dismiss) private var dismiss
+    private var title: String {
+        !model.connected ? "示例参数" : model.videoMode ? "视频参数（机身回报）" : "拍照参数（机身回报）"
+    }
+    var body: some View {
+        NavigationStack {
+            List(CameraReadout.all.filter { $0.code(movie: model.videoMode) != 0 }) { field in
+                ReadingRow(field: field, value: model.readings[field] ?? CameraReadout.unavailable)
+            }
+            .scrollContentBackground(.hidden).background(MonitorUI.bg)
+            .navigationTitle(title).navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("关闭") { dismiss() } } }
+        }
+        .preferredColorScheme(.dark)
+    }
+}
+
+private struct ReadingRow: View {
+    let field: CameraReadout
+    let value: String
+    var body: some View {
+        let shown = field == .card && value.isEmpty ? "未报告存储卡异常" : value
+        HStack {
+            Text(field.label).foregroundColor(MonitorUI.secondaryText)
+            Spacer()
+            Text(shown).foregroundColor(MonitorUI.text)
+        }
+    }
+}
+
+// MARK: - Settings (iOS Settings-style grouped list)
+
+/// Environment actions so the sheet can trigger root-level alerts/sheets without owning them.
+private struct OpenDiagnosticsKey: EnvironmentKey { static let defaultValue: (() -> Void)? = nil }
+private struct OpenHelpKey: EnvironmentKey { static let defaultValue: (() -> Void)? = nil }
+private struct OpenReadingsKey: EnvironmentKey { static let defaultValue: (() -> Void)? = nil }
+private struct AskDisconnectKey: EnvironmentKey { static let defaultValue: (() -> Void)? = nil }
+private struct AskRemoteKey: EnvironmentKey { static let defaultValue: (() -> Void)? = nil }
+extension EnvironmentValues {
+    var openDiagnostics: (() -> Void)? { get { self[OpenDiagnosticsKey.self] } set { self[OpenDiagnosticsKey.self] = newValue } }
+    var openHelp: (() -> Void)? { get { self[OpenHelpKey.self] } set { self[OpenHelpKey.self] = newValue } }
+    var openReadings: (() -> Void)? { get { self[OpenReadingsKey.self] } set { self[OpenReadingsKey.self] = newValue } }
+    var askDisconnect: (() -> Void)? { get { self[AskDisconnectKey.self] } set { self[AskDisconnectKey.self] = newValue } }
+    var askRemote: (() -> Void)? { get { self[AskRemoteKey.self] } set { self[AskRemoteKey.self] = newValue } }
+}
+
+/// 设置 page (left rail 设置): the same grouped list as before, hosted inline in landscape.
+/// "完成" returns to the 画面 page; sheets for diagnostics / help / readings still present modally.
+struct SettingsSheet: View {
+    @EnvironmentObject var model: MonitorModel
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.openDiagnostics) private var openDiagnostics
+    @Environment(\.openHelp) private var openHelp
+    @Environment(\.openReadings) private var openReadings
+    @Environment(\.askDisconnect) private var askDisconnect
+    @Environment(\.askRemote) private var askRemote
+    /// Set when hosted inline (设置 page): "完成" navigates back to 画面 instead of dismissing.
+    var inline = false
+    var onDone: (() -> Void)? = nil
+    private var gridNext: Int { model.grid == 0 ? 3 : model.grid == 3 ? 4 : 0 }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("监看显示") {
+                    Toggle("HUD 信息条", isOn: $model.hudEnabled)
+                    Toggle("镜像显示", isOn: $model.mirror)
+                    Toggle("触控对焦", isOn: $model.touchEnabled)
+                    Picker("构图网格", selection: Binding(get: { model.grid }, set: { model.grid = $0 })) {
+                        Text("关闭").tag(0); Text("三分").tag(3); Text("四分").tag(4)
+                    }
+                    Toggle("两倍放大", isOn: $model.zoom2x)
+                }
+                Section("辅助监看") {
+                    Toggle("波形图", isOn: $model.waveform)
+                    Toggle("直方图", isOn: $model.histogram)
+                    Toggle("峰值对焦", isOn: $model.peaking)
+                    Toggle("斑马纹", isOn: $model.zebra)
+                    Picker("斑马纹阈值", selection: Binding(get: { model.zebraThreshold }, set: { model.zebraThreshold = $0; model.zebra = true; model.saveLutSettings() })) {
+                        ForEach([85, 90, 95, 100], id: \.self) { Text("\($0)%").tag($0) }
+                    }
+                    Toggle("伪色", isOn: $model.falseColor)
+                }
+                Section("相机") {
+                    if model.connected {
+                        Toggle("闪光灯", isOn: Binding(get: { model.flashOn }, set: { _ in model.toggleFlash() }))
+                            .disabled(model.flashSupported == false || model.flashBusy || model.rapidActive)
+                        Button("查看全部参数读数") { close(); openReadings?() }
+                        Button(model.rapidActive ? "关闭保护速传" : "保护速传…") { close(); model.toggleProtectedTransfer() }
+                            .disabled(model.busy)
+                        if !model.monitoring && !model.rapidActive { Button("远程控制监看…") { close(); askRemote?() } }
+                        Button("断开相机", role: .destructive) { close(); askDisconnect?() }
+                    } else if model.connecting {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("正在连接相机…").foregroundColor(MonitorUI.secondaryText)
+                        }
+                    } else {
+                        Button("连接相机") { close(); model.connectTapped() }
+                        if model.cameraDenied {
+                            Button("打开系统设置") { close(); model.openSystemSettings() }
+                        }
+                    }
+                    if model.hasDisplay && model.lutEnabled && model.activeLut != nil && model.lutStrength > 0 {
+                        Button("存原始帧（不含 LUT）") { close(); model.saveMonitorFrame(includeLut: false) }
+                    }
+                }
+                Section("帮助与诊断") {
+                    Button("连接帮助") { openHelp?() }
+                    Button("查看诊断记录") { openDiagnostics?() }
+                }
+                Section {
+                    Text("Nikon Monitor 1.0.4 · iOS\n基于 zhangyule0/z30monitor（PTP 协议核心）")
+                        .font(.system(size: 12)).foregroundColor(MonitorUI.secondaryText)
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(MonitorUI.bg)
+            .onAppear { model.refreshFlash() }
+            .navigationTitle("设置").navigationBarTitleDisplayMode(.inline)
+            .toolbarColorScheme(.dark, for: .navigationBar)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("完成") { close() } }
+            }
+        }
+        .preferredColorScheme(.dark)
+        .presentationDetents([.large])
+        .presentationDragIndicator(.visible)
+    }
+
+    private func close() {
+        if inline { onDone?() } else { dismiss() }
+    }
+}
+
+/// Inline host for the 设置 page: the environment actions come from ContentView.
+struct SettingsPage: View {
+    @Binding var page: MonitorPage
+    var body: some View { SettingsSheet(inline: true, onDone: { page = .picture }) }
+}
+
+// MARK: - Reusable styles
+
+struct PillButtonStyle: ButtonStyle {
+    var fill: Color; var border: Color; var text: Color = MonitorUI.text
+    var height: CGFloat = 42; var size: CGFloat = 12.5; var bold: Bool = false
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: size, weight: bold ? .bold : .regular)).foregroundColor(text)
+            .padding(.horizontal, 14).frame(height: height)
+            .background(RoundedRectangle(cornerRadius: height / 2).fill(fill.opacity(configuration.isPressed ? 0.7 : 1))
+                .overlay(RoundedRectangle(cornerRadius: height / 2).stroke(border, lineWidth: 1)))
+    }
+}
+
+struct CircleButtonStyle: ButtonStyle {
+    var size: CGFloat = 38
+    var fontSize: CGFloat = 20
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.font(.system(size: fontSize)).foregroundColor(MonitorUI.text)
+            .frame(width: size, height: size)
+            .background(Circle().fill(Color(hex: 0x12151D).opacity(0.7))
+                .overlay(Circle().stroke(MonitorUI.borderStrong, lineWidth: 1)).opacity(configuration.isPressed ? 0.7 : 1))
+    }
+}
+
+struct ToolButtonStyle: ButtonStyle {
+    var active: Bool; var gold: Bool
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.font(.system(size: 10, weight: active ? .bold : .regular))
+            .foregroundColor(active ? (gold ? MonitorUI.gold : MonitorUI.cyan) : MonitorUI.text)
+            .frame(maxWidth: .infinity).frame(height: 42)
+            .background(RoundedRectangle(cornerRadius: 10).fill(active ? (gold ? MonitorUI.goldTint : MonitorUI.cyanTint) : .clear)
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(active ? (gold ? MonitorUI.goldBorder : MonitorUI.cyanBorder) : .clear, lineWidth: 1)))
+    }
+}
+
+struct ReadoutCell: View {
+    let field: CameraReadout
+    let value: String
+    let selected: Bool
+    let compact: Bool
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(field == .picture && compact ? "校准" : field.label)
+                .font(.system(size: 9.5)).foregroundColor(selected ? MonitorUI.gold : MonitorUI.secondaryText)
+            Text(value).font(.system(size: 13, weight: .bold)).monospacedDigit()
+                .foregroundColor(selected ? MonitorUI.gold : MonitorUI.text).lineLimit(1).minimumScaleFactor(0.7)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 7).padding(.vertical, 5)
+        .background(RoundedRectangle(cornerRadius: 9).fill(selected ? MonitorUI.goldTint : .clear)
+            .overlay(RoundedRectangle(cornerRadius: 9).stroke(selected ? MonitorUI.goldBorder : .clear, lineWidth: 1)))
+        .animation(.easeInOut(duration: 0.16), value: selected)
+    }
+}
+
+/// Camera readout value chips (portrait 2×3 grid / landscape rail).
+struct DiagnosticsSheet: View {
+    @EnvironmentObject var model: MonitorModel
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    Label("日志实时保存至：文件 App → 我的 iPhone → Nikon Monitor → Nikon Monitor 日志.log", systemImage: "folder")
+                        .font(.system(size: 11)).foregroundColor(MonitorUI.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text("\(model.connected ? model.cameraModel : "未连接") / iOS\n硬件验证：未完成\n不包含照片或视频内容。\n\n\(model.log.text)")
+                        .font(.system(size: 12, design: .monospaced)).foregroundColor(MonitorUI.text)
+                        .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(16)
+            }
+            .background(MonitorUI.bg)
+            .navigationTitle("最近诊断记录").navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("复制") { UIPasteboard.general.string = model.log.text }
+                }
+                ToolbarItem(placement: .bottomBar) {
+                    Button("导出") {
+                        // Share the persisted log file itself (covers history beyond the in-memory ring).
+                        exportURL = model.log.fileURL
+                    }
+                }
+            }
+            .sheet(isPresented: Binding(get: { exportURL != nil }, set: { if !$0 { exportURL = nil } })) {
+                if let url = exportURL { ShareSheet(items: [url]) }
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+    @StateBox private var exportURL: URL?
+    init() {}
+}
+
+struct ShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+    func makeUIViewController(context: Context) -> UIActivityViewController { UIActivityViewController(activityItems: items, applicationActivities: nil) }
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
+// MARK: - Alerts / menus applied at root (kept separate for readability)
+
+extension ContentView {
+    func applyRootModifiers<V: View>(_ view: V) -> some View { view }
+}
