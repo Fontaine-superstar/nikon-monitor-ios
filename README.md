@@ -63,7 +63,7 @@
 
 ### 下载
 
-前往 [Releases](../../releases) 页面下载最新版本的 `Nikon monitor x.x.x.ipa`。
+前往 [Releases](../../releases) 页面下载最新版本的 `Nikon.monitor.x.x.x.ipa`（GitHub 会把文件名中的空格显示为点）。
 
 ### 安装到 iPhone
 
