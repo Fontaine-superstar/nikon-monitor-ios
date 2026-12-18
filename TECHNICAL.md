@@ -59,11 +59,14 @@ xcodebuild -project Z30Monitor.xcodeproj -scheme Z30Monitor \
   CODE_SIGNING_ALLOWED=NO build
 ```
 
-打包未签名真机 ipa（文件名自动取 `Nikon monitor <版本号>.ipa`，当前 1.0.4）：
+打包未签名真机 ipa（文件名自动取 `Nikon monitor <版本号>.ipa`，当前 1.0.5）：
 
 ```bash
-./package_ipa.sh     # → build/Nikon monitor 1.0.4.ipa
+./package_ipa.sh            # 每次自动修订号 +1、构建号 +1，输出到 build/ 并复制到 iCloud「未命名文件夹」
+./package_ipa.sh --minor    # 次版本 +1（1.0.5 → 1.1.0）；--major 主版本 +1；--no-bump 不升版本
 ```
+
+版本号唯一来源是 `Z30Monitor/Info.plist`（`CFBundleShortVersionString` / `CFBundleVersion`）；脚本同步更新 `generate_project.py` 与 `project.pbxproj`，应用内显示的版本从 Bundle 读取。iCloud 交付目录：`~/Library/Mobile Documents/com~apple~CloudDocs/Downloads/未命名文件夹/`（可用环境变量 `IPA_OUT_DIR` 覆盖）。
 
 协议核心单测（macOS，无需 Xcode 工程）：
 
