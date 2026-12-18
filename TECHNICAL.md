@@ -120,7 +120,7 @@ ImageCaptureCore 的 `requestOpenSession` **已经替我们打开了 PTP 会话*
 
 `MonitorModel.connectTapped()` 会（重新）启动设备浏览器，并最多等待 20 秒让刚插入的相机完成枚举、给授权弹窗留出操作时间，再打开会话。每一步都写入诊断日志（设置 → 查看诊断记录）。
 
-诊断日志同时实时保存到 App 的 Documents 目录，文件名为 `Nikon Monitor 日志.log`（超过 2 MB 轮转为 `.1.log`）。iOS 的「文件」App 中路径为 **我的 iPhone → Nikon Monitor → Nikon Monitor 日志.log**（Info.plist 已启用 `UIFileSharingEnabled` 与 `LSSupportsOpeningDocumentsInPlace`）。诊断页的「导出」直接分享该文件。
+诊断日志同时实时保存到 App 的 Documents 目录，文件名为 `Nikon Monitor 日志.log`；单个文件每 400 KB 轮转一次，最多保留 4 个归档（`.1.log`…`.4.log`），**全部日志文件合计不超过 2 MB**（`DiagnosticLog.totalBytesLimit`，删除最旧归档）。iOS 的「文件」App 中路径为 **我的 iPhone → Nikon Monitor → Nikon Monitor 日志.log**（Info.plist 已启用 `UIFileSharingEnabled` 与 `LSSupportsOpeningDocumentsInPlace`）。诊断页的「导出」直接分享该文件。
 
 iOS 首次连接会弹出系统级「控制相机」授权，由 `requestControlAuthorization` 触发。**`Info.plist` 必须包含 `NSCameraUsageDescription`**（Apple 文档对 ImageCaptureCore 的硬性要求）——缺少它时系统会直接返回 `.denied` 且不弹窗。被拒后再次点「连接相机」会先调用 `resetControlAuthorization` 再重新请求弹窗；仍被拒则界面提供「打开系统设置」入口。
 
