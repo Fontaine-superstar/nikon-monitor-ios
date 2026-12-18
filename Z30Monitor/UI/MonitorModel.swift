@@ -429,7 +429,7 @@ final class MonitorModel: ObservableObject {
         if args.contains("-debugPeaking") { peaking = true }
         if args.contains("-debugFalseColor") { falseColor = true }
         #endif
-        log.add("Nikon Monitor 1.0.4 (iOS) / \(UIDeviceName()) / \(ProcessInfo.processInfo.operatingSystemVersionString)")
+        log.add("Nikon Monitor \(MonitorModel.appVersionString) (iOS) / \(UIDeviceName()) / \(ProcessInfo.processInfo.operatingSystemVersionString)")
         // 500 ms UI ticker (refreshFrameStatus in MonitorScreen).
         timerCancellable = Timer.publish(every: 0.5, on: .main, in: .common)
             .autoconnect()
@@ -2884,6 +2884,15 @@ final class MonitorModel: ObservableObject {
     """
 
     /// Project homepage (设置 → 帮助与诊断 → 连接帮助).
+    /// "1.0.4" (or "1.0.4 (7)" when the build number is set) read from the bundle, so the shown
+    /// version always matches the packaged ipa without editing any source string.
+    static var appVersionString: String {
+        let info = Bundle.main.infoDictionary
+        let short = info?["CFBundleShortVersionString"] as? String ?? "—"
+        let build = info?["CFBundleVersion"] as? String ?? ""
+        return build.isEmpty || build == "1" ? short : "\(short) (\(build))"
+    }
+
     static let projectHomepage = URL(string: "https://github.com/Fontaine-superstar/nikon-monitor-ios")!
 
     /// Opens the project homepage in Safari. Handed the model's UIKit import so the call site in

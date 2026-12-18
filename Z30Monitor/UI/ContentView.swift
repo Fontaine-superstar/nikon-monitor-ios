@@ -334,7 +334,7 @@ struct SettingsSheet: View {
                     Button("查看诊断记录") { openDiagnostics?() }
                 }
                 Section {
-                    Text("Nikon Monitor 1.0.4 · iOS\n部分逻辑参考 zhangyule0/z30monitor\n部分代码引用 OpenZCine")
+                    Text("Nikon Monitor \(MonitorModel.appVersionString) · iOS\n部分逻辑参考 zhangyule0/z30monitor\n部分代码引用 OpenZCine")
                         .font(.system(size: 12)).foregroundColor(MonitorUI.secondaryText)
                         .id("settings.end")
                 }
