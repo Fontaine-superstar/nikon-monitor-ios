@@ -6,29 +6,44 @@ import simd
 
 /// Computes the luma / RGB histogram and the waveform off the main thread.
 ///
-/// The waveform keeps the original point-cloud representation (one sample → one point at
-/// `(x, 63 - lumaBin)`) but the sampling grid is 192 × 108 (was 96 × 54), so the small tile
-/// shows four times as many points; `waveformRGB` additionally carries each sample's R / G / B
-/// level for the enlarged three-channel view.
+/// Modelled on OpenZCine's `ScopeSampler` (OpenCineMedia): the walk is over the
+/// **full-resolution** frame pixels, every channel is kept at its full 8-bit code value
+/// (256 bins, no 64-level quantisation) and the horizontal position of a trace is the real pixel
+/// column. The waveform is then accumulated as a per-(column, level) density and rasterised
+/// straight into the two pictures the views draw:
+///
+/// * `waveformImage` — the small card's original raster (192 × 64), in its original #80F5D0
+///   additive look. The density is folded into that raster by summing, so every sample still
+///   contributes; only the output picture has the size the card always had.
+/// * `waveformRGBImage` — three additive channel traces (OpenZCine overlay R/G/B palette) at
+///   the enlarged view's own drawing size, so no display-time minification aliases the trace.
 public final class ScopeAnalyzer {
-    public static let sampleWidth = 192
-    public static let sampleHeight = 108
-    public static let binCount = 64
+    /// 8-bit code levels: luma, R, G and B each have their own 256-bin histogram.
+    public static let binCount = 256
+    /// Small waveform picture: the card's raster size before this change (192 × 64).
+    public static let smallWidth = 192
+    public static let smallHeight = 64
+    /// Enlarged RGB waveform picture: the enlarged view draws 364 pt wide × 156 pt high; the
+    /// raster uses the frame's own column count (one column per frame column, capped) so the
+    /// trace has no gaps when it is drawn at the view's size.
+    public static let rgbMaxWidth = 1092
+    public static let rgbHeight = 156
 
     public struct Snapshot {
-        public var histogramBins = [Int](repeating: 0, count: 64)
+        /// 256-bin luma histogram.
+        public var histogramBins = [Int](repeating: 0, count: ScopeAnalyzer.binCount)
         public var histogramPeak = 0
-        /// Per-channel 64-bin histograms (stacked RGB histogram view).
-        public var redBins = [Int](repeating: 0, count: 64)
-        public var greenBins = [Int](repeating: 0, count: 64)
-        public var blueBins = [Int](repeating: 0, count: 64)
-        /// (x, y) pairs in sample space; y is `63 - bin` so the waveform plots bottom-up.
-        public var waveformPoints = [Float]()
-        /// (x, r, g, b) per sample: `63 - channelBin` for red, green and blue.
-        public var waveformRGB = [Float]()
+        /// Per-channel 256-bin histograms (RGB histogram views).
+        public var redBins = [Int](repeating: 0, count: ScopeAnalyzer.binCount)
+        public var greenBins = [Int](repeating: 0, count: ScopeAnalyzer.binCount)
+        public var blueBins = [Int](repeating: 0, count: ScopeAnalyzer.binCount)
         public var hasHistogram = false
         public var hasRGBHistogram = false
         public var hasWaveform = false
+        /// Small tile waveform picture, RGBA opaque on black: draw with `.plusLighter`.
+        public var waveformImage: CGImage?
+        /// Enlarged three-channel waveform picture, RGBA opaque on black: draw with `.plusLighter`.
+        public var waveformRGBImage: CGImage?
 
         public init() {}
     }
@@ -38,48 +53,51 @@ public final class ScopeAnalyzer {
     /// `pixels` is RGBA8 (or BGRA8 when `bgra`), row-major, `width * bytesPerRow` bytes per row.
     public func analyze(pixels: [UInt8], width: Int, height: Int, bytesPerRow: Int, bgra: Bool,
                         histogram: Bool, waveform: Bool) -> Snapshot? {
-        guard !pixels.isEmpty, histogram || waveform else { return nil }
+        guard !pixels.isEmpty, width > 0, height > 0, histogram || waveform else { return nil }
         var out = Snapshot()
-        if histogram {
-            out.histogramBins = [Int](repeating: 0, count: 64)
-            out.redBins = [Int](repeating: 0, count: 64)
-            out.greenBins = [Int](repeating: 0, count: 64)
-            out.blueBins = [Int](repeating: 0, count: 64)
-        }
-        let count = ScopeAnalyzer.sampleWidth * ScopeAnalyzer.sampleHeight
+        let sw = ScopeAnalyzer.smallWidth, sh = ScopeAnalyzer.smallHeight
+        let rw = min(width, ScopeAnalyzer.rgbMaxWidth), rh = ScopeAnalyzer.rgbHeight
+        var small = [UInt16]()
+        var rgbR = [UInt16](), rgbG = [UInt16](), rgbB = [UInt16]()
         if waveform {
-            out.waveformPoints.reserveCapacity(count * 2)
-            out.waveformRGB.reserveCapacity(count * 4)
+            small = [UInt16](repeating: 0, count: sw * sh)
+            rgbR = [UInt16](repeating: 0, count: rw * rh)
+            rgbG = rgbR; rgbB = rgbR
         }
         var peak = 0
-        let sw = ScopeAnalyzer.sampleWidth, sh = ScopeAnalyzer.sampleHeight
-        // Nearest-neighbour downsample; close enough for a 64-bin scope and no second render pass.
-        for sy in 0..<sh {
-            let y = min(height - 1, sy * height / sh)
-            let row = y * bytesPerRow
-            for sx in 0..<sw {
-                let x = min(width - 1, sx * width / sw)
-                let i = row + x * 4
-                let r = Int(pixels[i + (bgra ? 2 : 0)])
-                let g = Int(pixels[i + 1])
-                let b = Int(pixels[i + (bgra ? 0 : 2)])
-                let luma = (54 * r + 183 * g + 19 * b) >> 8
-                let bin = luma >> 2
-                if histogram {
-                    out.histogramBins[bin] += 1
-                    out.redBins[r >> 2] += 1
-                    out.greenBins[g >> 2] += 1
-                    out.blueBins[b >> 2] += 1
-                    peak = max(peak, out.histogramBins[bin])
-                }
-                if waveform {
-                    let fx = Float(sx)
-                    out.waveformPoints.append(fx)
-                    out.waveformPoints.append(Float(63 - bin))
-                    out.waveformRGB.append(fx)
-                    out.waveformRGB.append(Float(63 - (r >> 2)))
-                    out.waveformRGB.append(Float(63 - (g >> 2)))
-                    out.waveformRGB.append(Float(63 - (b >> 2)))
+
+        pixels.withUnsafeBufferPointer { buf in
+            let p = buf.baseAddress!
+            let rOffset = bgra ? 2 : 0
+            let bOffset = bgra ? 0 : 2
+            for y in 0..<height {
+                let row = y * bytesPerRow
+                for x in 0..<width {
+                    let i = row + x * 4
+                    let r = Int(p[i + rOffset])
+                    let g = Int(p[i + 1])
+                    let b = Int(p[i + bOffset])
+                    // Rec.709 luma in 8-bit code value, rounded so white lands on 255.
+                    let luma = (54 * r + 183 * g + 19 * b + 128) >> 8
+                    if histogram {
+                        out.histogramBins[luma] += 1
+                        out.redBins[r] += 1
+                        out.greenBins[g] += 1
+                        out.blueBins[b] += 1
+                        if out.histogramBins[luma] > peak { peak = out.histogramBins[luma] }
+                    }
+                    if waveform {
+                        // Small tile: one column per 192-grid column, one row per 64-grid level.
+                        let sc = x * sw / width
+                        let sl = (255 - luma) * sh / 256
+                        small[sl * sw + sc] &+= 1
+                        // Enlarged RGB: display-resolution raster, 256 code levels down the rows
+                        // (row 0 = code 255, the top of the plot).
+                        let rc = x * rw / width
+                        rgbR[(255 - r) * rh / 256 * rw + rc] &+= 1
+                        rgbG[(255 - g) * rh / 256 * rw + rc] &+= 1
+                        rgbB[(255 - b) * rh / 256 * rw + rc] &+= 1
+                    }
                 }
             }
         }
@@ -87,7 +105,69 @@ public final class ScopeAnalyzer {
         out.hasHistogram = histogram && peak > 0
         out.hasRGBHistogram = out.hasHistogram
         out.hasWaveform = waveform
+        if waveform {
+            // Additive coverage: one sample paints `single` of the colour; overlapping samples
+            // accumulate 1 − (1 − single)^n. The small tile folds more samples per cell, so its
+            // per-sample weight is lower and it saturates the same way.
+            // The full-resolution frame has far more samples than the old 192 × 108 grid;
+            // scale each sample's weight by that ratio so a folded cell reaches the same
+            // #80F5D0 coverage the dot cloud showed. With scale normalising the count, one
+            // old-grid-equivalent sample paints ~0.75 of the tint, i.e. a solid trace core.
+            let densityScale = Double(sw * 108) / Double(max(1, width * height))
+            out.waveformImage = ScopeAnalyzer.coverageImage(width: sw, height: sh, maps: [small],
+                                                           singles: [0.75], colors: [(0x80, 0xF5, 0xD0)],
+                                                           scale: densityScale)
+            out.waveformRGBImage = ScopeAnalyzer.coverageImage(width: rw, height: rh,
+                                                              maps: [rgbR, rgbG, rgbB],
+                                                              singles: [0.50, 0.50, 0.50],
+                                                              colors: [(255, 64, 54), (70, 240, 110), (72, 148, 255)])
+        }
         return out
+    }
+
+    /// Paints count maps in `[map][row * width + column]` (row 0 is the top of the picture) into
+    /// an opaque RGB image: each map contributes its colour with coverage `1 − (1 − single)^n`,
+    /// and the contributions are added, so overlapping R/G/B samples mix towards yellow / cyan /
+    /// white. Drawn by the views with `.plusLighter`, this behaves like stacked translucent
+    /// trace points over the live picture.
+    private static func coverageImage(width: Int, height: Int, maps: [[UInt16]], singles: [Double],
+                                      colors: [(Int, Int, Int)], scale: Double = 1) -> CGImage? {
+        let count = width * height
+        guard count > 0, maps.count == colors.count else { return nil }
+        var out = [UInt8](repeating: 0, count: count * 4)
+        // Precompute coverage per sample count; a count above the table is already opaque.
+        let limit = 256
+        var tables = [[Double]]()
+        for single in singles {
+            var t = [Double](repeating: 1, count: limit)
+            t[0] = 0
+            for n in 1..<limit { t[n] = 1 - pow(1 - single, Double(n) * scale) }
+            tables.append(t)
+        }
+        for m in 0..<maps.count {
+            let table = tables[m]
+            let color = colors[m]
+            let map = maps[m]
+            for i in 0..<count {
+                let n = Int(map[i])
+                if n == 0 { continue }
+                let a = table[min(n, limit - 1)]
+                let o = i * 4
+                let r = Double(out[o]) + Double(color.0) * a
+                let g = Double(out[o + 1]) + Double(color.1) * a
+                let b = Double(out[o + 2]) + Double(color.2) * a
+                out[o] = UInt8(min(255, r + 0.5)); out[o + 1] = UInt8(min(255, g + 0.5)); out[o + 2] = UInt8(min(255, b + 0.5))
+                out[o + 3] = 255
+            }
+        }
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let provider = CGDataProvider(data: Data(out) as CFData),
+              let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+                                  bytesPerRow: width * 4, space: space,
+                                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+                                  provider: provider, decode: nil, shouldInterpolate: true,
+                                  intent: .defaultIntent) else { return nil }
+        return image
     }
 }
 
@@ -128,7 +208,14 @@ public final class MonitorRenderer: NSObject, MTKViewDelegate {
     private let device: MTLDevice
     private let queue: MTLCommandQueue
     private let pipeline: MTLComputePipelineState
+    /// Peaking detector passes (frame resolution): separable re-blur, then Roberts ratio mask.
+    private let blurHPipeline: MTLComputePipelineState
+    private let blurVPipeline: MTLComputePipelineState
     private var frameTexture: MTLTexture?
+    /// Peaking detector textures: the horizontal blur plane and the final mask.
+    private var blurHTex: MTLTexture?
+    private var peakMaskTex: MTLTexture?
+    private var peakMaskSize = CGSize.zero
     private var atlasTexture: MTLTexture?
     private var atlasPixels: [UInt32]?
     private var atlasSize = 0
@@ -154,8 +241,14 @@ public final class MonitorRenderer: NSObject, MTKViewDelegate {
               let src = try? String(contentsOf: url, encoding: .utf8),
               let lib = try? device.makeLibrary(source: src, options: nil),
               let fn = lib.makeFunction(name: "monitorEffectsKernel"),
-              let p = try? device.makeComputePipelineState(function: fn) else { return nil }
+              let p = try? device.makeComputePipelineState(function: fn),
+              let bh = lib.makeFunction(name: "peakingBlurH"),
+              let bv = lib.makeFunction(name: "peakingBlurV"),
+              let ph = try? device.makeComputePipelineState(function: bh),
+              let pv = try? device.makeComputePipelineState(function: bv) else { return nil }
         pipeline = p
+        blurHPipeline = ph
+        blurVPipeline = pv
         super.init()
         view.device = device
         view.colorPixelFormat = .bgra8Unorm
@@ -227,6 +320,76 @@ public final class MonitorRenderer: NSObject, MTKViewDelegate {
         atlasSize = lut.size
     }
 
+    // MARK: - Focus peaking (OpenZCine detector)
+
+    /// Frame-resolution one-channel textures used by the peaking detector: the horizontal blur
+    /// plane and the final mask (allocated together for the current frame size).
+    private func peakingMask(for frame: MTLTexture) -> MTLTexture {
+        if let m = peakMaskTex, peakMaskSize.width == CGFloat(frame.width), peakMaskSize.height == CGFloat(frame.height) {
+            return m
+        }
+        func make() -> MTLTexture? {
+            let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r16Float, width: frame.width, height: frame.height, mipmapped: false)
+            desc.usage = [.shaderRead, .shaderWrite]
+            desc.storageMode = .private
+            return device.makeTexture(descriptor: desc)
+        }
+        guard let h = make(), let mask = make() else { return peakMaskTex ?? frame }
+        blurHTex = h
+        peakMaskTex = mask
+        peakMaskSize = CGSize(width: frame.width, height: frame.height)
+        return mask
+    }
+
+    /// Runs the three detector passes: luma + horizontal blur (from the frame), then the
+    /// vertical blur and squared-Roberts ratio into the mask.
+    private func runPeaking(frame: MTLTexture, mask: MTLTexture, strength: Float) {
+        guard let hTex = blurHTex,
+              let cmd = queue.makeCommandBuffer() else { return }
+        // Sensitivity 0…1 maps to OpenCineMonitorPeakingSensitivityScale: Low (50 %) 2.30/0.00522,
+        // Med (85 %) 2.10/0.00174, High (100 %) 1.90/0.00058. Linear between anchors, geometric
+        // step in the gate, matching the calibration.
+        let pct = Double(max(0, min(1, strength))) * 100
+        let ratio: Float
+        let gate: Float
+        if pct >= 85 {
+            let t = (pct - 85) / 15
+            ratio = Float(2.10 + (1.90 - 2.10) * t)
+            gate = Float(0.00174 * pow(0.00058 / 0.00174, t))
+        } else if pct >= 50 {
+            let t = (pct - 50) / 35
+            ratio = Float(2.30 + (2.10 - 2.30) * t)
+            gate = Float(0.00522 * pow(0.00174 / 0.00522, t))
+        } else {
+            let t = pct / 50
+            ratio = Float(2.59 + (2.30 - 2.59) * t)
+            gate = Float(0.025 * pow(0.00522 / 0.025, t))
+        }
+        var params = PeakingParams(ratioThreshold: ratio, noiseGate: gate)
+        let tw = 16, th = 16
+        func groups(_ w: Int, _ h: Int) -> MTLSize {
+            MTLSize(width: (w + tw - 1) / tw, height: (h + th - 1) / th, depth: 1)
+        }
+        let threads = MTLSize(width: tw, height: th, depth: 1)
+        if let e = cmd.makeComputeCommandEncoder() {
+            e.setComputePipelineState(blurHPipeline)
+            e.setTexture(frame, index: 0)
+            e.setTexture(hTex, index: 1)
+            e.dispatchThreadgroups(groups(frame.width, frame.height), threadsPerThreadgroup: threads)
+            e.endEncoding()
+        }
+        if let e = cmd.makeComputeCommandEncoder() {
+            e.setComputePipelineState(blurVPipeline)
+            e.setTexture(hTex, index: 0)
+            e.setTexture(frame, index: 1)
+            e.setTexture(mask, index: 2)
+            e.setBytes(&params, length: MemoryLayout<PeakingParams>.stride, index: 0)
+            e.dispatchThreadgroups(groups(frame.width, frame.height), threadsPerThreadgroup: threads)
+            e.endEncoding()
+        }
+        cmd.commit()
+    }
+
     // MARK: - MTKViewDelegate
 
     public func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
@@ -254,10 +417,17 @@ public final class MonitorRenderer: NSObject, MTKViewDelegate {
 
         let out = drawable.texture
         let n = fx.lut != nil ? max(1, atlasSize) : 1
+        // Peaking mask: computed from the frame at its own resolution before the composite, so
+        // the detector works on real frame pixels (as OpenZCine does) rather than on
+        // bilinear-upsampled drawable pixels.
+        if fx.peaking {
+            runPeaking(frame: frame, mask: peakingMask(for: frame), strength: fx.peakingStrength)
+        }
         enc.setComputePipelineState(pipeline)
         enc.setTexture(frame, index: 0)
         enc.setTexture(atlas, index: 1)
         enc.setTexture(out, index: 2)
+        enc.setTexture(peakingMask(for: frame), index: 3)
         var u = Uniforms(size: Float(n),
                          stride: Float(n + 2),
                          columns: Float(fx.lut?.columns ?? 1),
@@ -325,6 +495,12 @@ public final class MonitorRenderer: NSObject, MTKViewDelegate {
         ScopeAnalyzer().analyze(pixels: pixels, width: width, height: height, bytesPerRow: width * 4, bgra: false,
                                 histogram: histogram, waveform: waveform)
     }
+}
+
+/// Swift mirror of `PeakingParams` in MonitorEffects.metal.
+struct PeakingParams {
+    var ratioThreshold: Float
+    var noiseGate: Float
 }
 
 /// Swift mirror of the `Uniforms` struct in MonitorEffects.metal (keep field order in sync).

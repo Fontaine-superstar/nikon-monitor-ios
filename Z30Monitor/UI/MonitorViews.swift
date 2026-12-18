@@ -229,9 +229,10 @@ struct ScopePlotView: View {
         }
     }
 
-    /// Original waveform look, untouched: #80F5D0 dot cloud (one point per sample) over the
-    /// quarter grid. Only the sampling grid behind it got denser (192 × 108 instead of 96 × 54),
-    /// so the point size is halved to keep the same visual density as before.
+    /// Waveform trace as an additive density image produced by `ScopeAnalyzer`: each pixel
+    /// column of the frame maps to one image column and each 8-bit level to one row, so the
+    /// plot keeps the original card size and colour (#80F5D0) while the sampling behind it is
+    /// full-resolution (OpenZCine `ScopeSampler` model) rather than a 192 × 108 dot grid.
     private var waveform: some View {
         Canvas { ctx, size in
             guard snapshot.hasWaveform else { return }
@@ -241,16 +242,12 @@ struct ScopePlotView: View {
                 grid.move(to: CGPoint(x: 0, y: y)); grid.addLine(to: CGPoint(x: size.width, y: y))
             }
             ctx.stroke(grid, with: .color(Color(hex: 0x8A9BB0).opacity(0.25)), lineWidth: 0.8)
-            var pts = Path()
-            let n = snapshot.waveformPoints.count / 2
-            // Same density as the former 96-column / ~1.8 pt dots: 192 columns → ~0.9 pt dots.
-            let dot = max(0.6, min(1.1, size.width / 300))
-            for i in 0..<n {
-                let x = CGFloat(snapshot.waveformPoints[2 * i]) / CGFloat(ScopeAnalyzer.sampleWidth) * size.width
-                let y = CGFloat(snapshot.waveformPoints[2 * i + 1]) / 64 * size.height
-                pts.addRect(CGRect(x: x, y: y, width: dot, height: dot))
+            if let image = snapshot.waveformImage {
+                ctx.drawLayer { layer in
+                    layer.blendMode = .plusLighter
+                    layer.draw(Image(decorative: image, scale: 1), in: CGRect(origin: .zero, size: size))
+                }
             }
-            ctx.fill(pts, with: .color(Color(hex: 0x80F5D0).opacity(0.34)))
         }
     }
 
@@ -503,24 +500,16 @@ struct EnlargedWaveformView: View {
                     }
                     ctx.stroke(grid, with: .color(EnlargedHistogramView.yellow.opacity(0.85)),
                                style: StrokeStyle(lineWidth: 1, dash: [3.5, 3]))
-                    guard snapshot.hasWaveform, snapshot.waveformRGB.count >= 4 else { return }
-                    let src = snapshot.waveformRGB
-                    let n = src.count / 4
-                    let dot = max(1.2, min(2.2, w / 150))
-                    let columns = CGFloat(ScopeAnalyzer.sampleWidth)
+                }
+                Canvas { ctx, size in
+                    let w = size.width, h = size.height
+                    guard snapshot.hasWaveform, let image = snapshot.waveformRGBImage else { return }
+                    // RGB trace: three additive channels from the density image (256 levels per
+                    // channel, one image column per frame column). Flips vertically so code 0
+                    // sits at the bottom of the plot.
                     ctx.drawLayer { layer in
                         layer.blendMode = .plusLighter
-                        var red = Path(), green = Path(), blue = Path()
-                        for i in 0..<n {
-                            let base = 4 * i
-                            let x = CGFloat(src[base]) / columns * w
-                            red.addRect(CGRect(x: x, y: CGFloat(src[base + 1]) / 64 * h, width: dot, height: dot))
-                            green.addRect(CGRect(x: x, y: CGFloat(src[base + 2]) / 64 * h, width: dot, height: dot))
-                            blue.addRect(CGRect(x: x, y: CGFloat(src[base + 3]) / 64 * h, width: dot, height: dot))
-                        }
-                        layer.fill(red, with: .color(Color(hex: 0xFF453A).opacity(0.42)))
-                        layer.fill(green, with: .color(Color(hex: 0x32D74B).opacity(0.42)))
-                        layer.fill(blue, with: .color(Color(hex: 0x0A84FF).opacity(0.42)))
+                        layer.draw(Image(decorative: image, scale: 1), in: CGRect(x: 0, y: 0, width: w, height: h))
                     }
                 }
                 // IRE labels on top of the trace, pinned inside the left edge.

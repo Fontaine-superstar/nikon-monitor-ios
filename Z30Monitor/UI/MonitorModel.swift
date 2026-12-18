@@ -101,9 +101,16 @@ final class MonitorModel: ObservableObject {
             } else if recording != .startAccepted && recording != .stopAccepted {
                 if recordingSince != nil { recordingSince = nil }
             }
+            // Stamp the moment a pending state was entered, so the mode probe can tell a state
+            // that is merely waiting for the body from one that is stuck (see onModeProbe).
+            if recording != oldValue {
+                pendingSince = (recording == .startAccepted || recording == .stopAccepted) ? Date() : nil
+            }
         }
     }
     @Published var recordingSince: Date?
+    /// When `recording` entered .startAccepted / .stopAccepted; nil when settled.
+    private var pendingSince: Date?
     @Published var readings = [CameraReadout: String]()
     /// Photo / movie mode. Driven only by the camera's own ApplicationMode property (0xD1F0):
     /// the app never switches it, the user flips the camera's photo / movie switch.
@@ -157,6 +164,54 @@ final class MonitorModel: ObservableObject {
     }
     @Published var touchEnabled = true
     @Published var fullScreen = false
+
+    // MARK: - On-screen element switches (设置 → 辅助监看)
+
+    /// The five items that can be drawn over the live picture. Each switch turns the WHOLE item
+    /// off — the view is not rendered at all — rather than blanking its graphics or text while it
+    /// keeps occupying its place. All default to on, which is the behaviour before these existed.
+    enum OverlayItem: String, CaseIterable, Identifiable {
+        case topBar, bottomTiles, statusBadges, afBrackets, splitHandle
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .topBar: return "顶部信息条"
+            case .bottomTiles: return "底部信息块"
+            case .statusBadges: return "状态徽标"
+            case .afBrackets: return "AF 对焦框"
+            case .splitHandle: return "分屏分割线"
+            }
+        }
+        var subtitle: String {
+            switch self {
+            case .topBar: return "焦距 · 快门 · 光圈 · ISO · WB · 时间码"
+            case .bottomTiles: return "波形图 · 直方图 · 剩余张数 · 格式 · 麦克风"
+            case .statusBadges: return "录像计时 · 画面卡顿提示"
+            case .afBrackets: return "相机回报的对焦区域"
+            case .splitHandle: return "LUT 原画对比的分界线"
+            }
+        }
+        private var defaultsKey: String { "overlay." + rawValue }
+    }
+
+    /// Which of the five items are switched off. A set so the views can test membership directly.
+    @Published var hiddenOverlays: Set<OverlayItem> = []
+
+    /// Whether `item`'s switch is on, as stored (defaults to true when never set).
+    static func overlayStoredOn(_ item: OverlayItem) -> Bool {
+        UserDefaults.standard.object(forKey: "overlay." + item.rawValue) as? Bool ?? true
+    }
+
+    /// True when `item` should be drawn over the picture. Off items live in `hiddenOverlays`,
+    /// which is restored from UserDefaults on launch.
+    func overlayShown(_ item: OverlayItem) -> Bool { !hiddenOverlays.contains(item) }
+
+    /// Flips one item's switch and persists it (one key per item, all defaulting to on).
+    func toggleOverlay(_ item: OverlayItem) {
+        let nowHidden = !hiddenOverlays.contains(item)
+        if nowHidden { hiddenOverlays.insert(item) } else { hiddenOverlays.remove(item) }
+        UserDefaults.standard.set(!nowHidden, forKey: "overlay." + item.rawValue)
+    }
 
     // Lens / storage card / flash (polled from the body)
     @Published var focalLengthMM: Int?
@@ -222,6 +277,11 @@ final class MonitorModel: ObservableObject {
     @Published var mediaLoading = false
     @Published var mediaNotice = ""
     @Published var mediaPreview: MediaPreview?
+    /// Storage slots the body reports as inserted (one per card; two on a dual-slot body).
+    @Published var mediaStorages: [NikonCamera.StorageSlot] = []
+    /// The card the media page is listing; nil means "all cards" (before any enumeration, or
+    /// a single-slot body where there is nothing to switch).
+    @Published var mediaStorageId: UInt32?
 
     // Scopes / focus overlay
     @Published var scopes: ScopeAnalyzer.Snapshot?
@@ -345,6 +405,8 @@ final class MonitorModel: ObservableObject {
         lutSplit = d.bool(forKey: "lut.split")
         lutSplitPos = min(0.92, max(0.08, d.float(forKey: "lut.splitPos") == 0 ? 0.5 : d.float(forKey: "lut.splitPos")))
         lutCategory = LutCategory(rawValue: d.string(forKey: "lut.category") ?? "") ?? .all
+        // Restore which on-screen items are switched off (see OverlayItem).
+        hiddenOverlays = Set(OverlayItem.allCases.filter { !MonitorModel.overlayStoredOn($0) })
         zebraThreshold = d.object(forKey: "zebra") as? Int ?? 95
         // The old builds saved the Android app's 5 / 10 / 20 choice under "fps" (there is no UI for
         // it any more). Those values were a throttle, not a capability: migrate them once to the
@@ -360,6 +422,13 @@ final class MonitorModel: ObservableObject {
         if let saved = d.string(forKey: "lut.file"), !saved.isEmpty {
             restoreLut(id: saved)
         }
+        #if DEBUG
+        // Screenshot aids for the monitor effects (simctl cannot tap the assist popups):
+        //   -debugPeaking sets focus peaking on, -debugFalseColor sets false colour on.
+        let args = ProcessInfo.processInfo.arguments
+        if args.contains("-debugPeaking") { peaking = true }
+        if args.contains("-debugFalseColor") { falseColor = true }
+        #endif
         log.add("Nikon Monitor 1.0.4 (iOS) / \(UIDeviceName()) / \(ProcessInfo.processInfo.operatingSystemVersionString)")
         // 500 ms UI ticker (refreshFrameStatus in MonitorScreen).
         timerCancellable = Timer.publish(every: 0.5, on: .main, in: .common)
@@ -605,7 +674,7 @@ final class MonitorModel: ObservableObject {
         connected = false; connecting = false; cameraDenied = false; busy = false; rapidActive = false
         streaming = false; monitoring = false; phase = .idle
         frameStalledSeconds = nil
-        recording = .unknown; recordingSince = nil
+        recording = .unknown; recordingSince = nil; pendingSince = nil
         focalLengthMM = nil; cardFreeBytes = nil; cardTotalBytes = nil; cardFreeImages = nil
         burstHolding = false
         isoAutoAvailable = false; isoAutoOn = false; isoAutoProperty = nil
@@ -614,6 +683,7 @@ final class MonitorModel: ObservableObject {
         flashOn = false; flashSupported = nil; flashBusy = false
         videoMode = false; appModeKnown = false; liveFps = 0; wbKelvin = nil; movieSpecLabel = nil
         mediaItems = []; mediaThumbnails = [:]; mediaLoading = false; mediaNotice = ""; mediaPreview = nil
+        mediaStorages = []; mediaStorageId = nil; mediaGeneration &+= 1
         enterStandby()
         notice = "\(title)\n\(detail)"
         setStatus(title, detail)
@@ -1756,17 +1826,37 @@ final class MonitorModel: ObservableObject {
         // soon as recording stops on the camera body — even before/without a 0xC108 event).
         if let mask = probe.movieProhibit {
             let inRecording = (mask & (1 << 10)) != 0
-            if inRecording != recMaskFlag {
+            let bitFlipped = inRecording != recMaskFlag
+            // Reconcile a pending state against the body even when the bit did not flip: a stop
+            // (or a start the body never acted on) settles on the body without the bit changing
+            // relative to our last observation. Reading `recording` is main-thread work, so the
+            // decision itself is made inside the hop below; here we only decide whether to hop.
+            if bitFlipped || pendingSince != nil {
                 recMaskFlag = inRecording
                 DispatchQueue.main.async {
                     guard g == self.generation else { return }
+                    // A pending request gets 3 s to take effect — movie start / stop is not instant.
+                    let pendingStuck: Bool = {
+                        guard let since = self.pendingSince,
+                              Date().timeIntervalSince(since) > 3 else { return false }
+                        return (self.recording == .startAccepted || self.recording == .stopAccepted) && !inRecording
+                    }()
+                    guard bitFlipped || pendingStuck else { return }
                     if inRecording {
-                        // Promote .startAccepted/.unknown/.stopped/.stopped-body to .recording;
-                        // never undo a stop we just requested (.stopAccepted).
+                        // Promote .startAccepted/.unknown/.stopped to .recording; never undo a
+                        // stop we just requested (.stopAccepted) while the body still reports it
+                        // recording.
                         if self.recording != .recording && self.recording != .stopAccepted {
                             self.recording = .recording
                         }
-                    } else if self.recording == .recording {
+                    } else if self.recording == .recording || self.recording == .stopAccepted
+                                || (self.recording == .startAccepted && pendingStuck) {
+                        // The body has cleared its "recording" bit, so a stop we requested has
+                        // taken effect: land on .stopped. Without this, .stopAccepted could only
+                        // ever leave through a 0xC105/0xC108 event, and when the body does not send
+                        // one the shutter key stayed disabled forever (its guard is
+                        // `recording == .stopAccepted`). A start the body never acted on falls back
+                        // the same way so the operator can retry. The body's flag is the authority.
                         self.recording = .stopped
                     }
                 }
@@ -2295,6 +2385,12 @@ final class MonitorModel: ObservableObject {
         updateReading(.iso, "100"); updateReading(.whiteBalance, "自动"); updateReading(.picture, "标准")
         updateReading(.ev, "+0.0 EV"); updateReading(.quality, "演示图片"); updateReading(.afArea, "单点")
         updateReading(.release, "单张"); updateReading(.focus, "AF-S"); updateReading(.afArea, "单点")
+        #if DEBUG
+        // Screenshot aid: `-debugFakeFrame` pretends the standby photo is a live frame, so the
+        // full chrome (top bar, tiles, badges) is drawn and can be captured in the simulator,
+        // which has no USB camera channel. Debug builds only.
+        if ProcessInfo.processInfo.arguments.contains("-debugFakeFrame") { hasFrame = true }
+        #endif
         refreshScopes()
     }
 
@@ -2530,9 +2626,17 @@ final class MonitorModel: ObservableObject {
 
     // MARK: - Media page (存储卡中的图像)
 
+    /// Bumped whenever the displayed card changes or the library is reset, so a listing that is
+    /// still reading the previous card is discarded instead of overwriting the new card's grid.
+    private var mediaGeneration: UInt64 = 0
+
     /// Reads the camera card's object list and embedded thumbnails on the serial worker. Only
     /// JPEG/HEIF thumbnails are decoded; videos and RAW keep their name/kind card. Refuses
     /// gracefully (notice) while disconnected, recording or busy.
+    ///
+    /// On a dual-slot body the storage IDs are enumerated first (`NikonCamera.storages()`), the
+    /// currently selected card is kept if it is still inserted, otherwise the first card is used,
+    /// and only that card's handles are listed (`objectHandles(storage:)`).
     func refreshMediaLibrary() {
         guard connected, !rapidActive, camera != nil else {
             mediaNotice = connected ? "当前状态无法读取存储卡" : "连接相机后可浏览存储卡"
@@ -2540,12 +2644,23 @@ final class MonitorModel: ObservableObject {
         }
         guard !mediaLoading else { return }
         let g = generation
+        mediaGeneration &+= 1
+        let listing = mediaGeneration
+        let wantedStorage = mediaStorageId
         mediaLoading = true
         mediaNotice = ""
         worker.async { [weak self] in
             guard let self, g == self.generation, let cam = self.camera else { return }
             do {
-                let handles = try cam.objectHandles()
+                let slots = try cam.storages()
+                let selected = wantedStorage.flatMap { id in slots.first { $0.id == id } } ?? slots.first
+                var handles: [UInt32]
+                if let selected {
+                    handles = try cam.objectHandles(storage: selected.id)
+                } else {
+                    // No slot answered GetStorageInfo: fall back to the all-storages listing.
+                    handles = try cam.objectHandles()
+                }
                 var infos: [Ptp.ObjectInfo] = []
                 // Newest first; cap the list so a full card cannot stall the UI worker.
                 for handle in handles.reversed().prefix(240) {
@@ -2560,21 +2675,32 @@ final class MonitorModel: ObservableObject {
                     thumbs[info.handle] = image
                 }
                 DispatchQueue.main.async {
-                    guard g == self.generation else { return }
+                    guard g == self.generation, listing == self.mediaGeneration else { return }
+                    self.mediaStorages = slots
+                    self.mediaStorageId = selected?.id
                     self.mediaItems = infos
                     self.mediaThumbnails = thumbs
                     self.mediaLoading = false
                     self.mediaNotice = infos.isEmpty ? "存储卡中没有可显示的文件" : ""
-                    self.log.add("媒体: 读取 \(infos.count) 项，缩略图 \(thumbs.count)")
+                    self.log.add("媒体: \(slots.count) 张卡，读取卡 \(selected.map { Ptp.hex($0.id) } ?? "全部") \(infos.count) 项，缩略图 \(thumbs.count)")
                 }
             } catch {
                 DispatchQueue.main.async {
-                    guard g == self.generation else { return }
+                    guard g == self.generation, listing == self.mediaGeneration else { return }
                     self.mediaLoading = false
                     self.mediaNotice = "读取存储卡失败：\(self.describe(error))"
                 }
             }
         }
+    }
+
+    /// Switches the media page to another card slot and lists it afresh. No-op while a listing
+    /// is still underway so the in-flight result stays consistent with the selected card.
+    func selectMediaStorage(_ id: UInt32) {
+        guard mediaStorageId != id, !mediaLoading else { return }
+        mediaStorageId = id
+        mediaItems = []; mediaThumbnails = [:]; mediaNotice = ""; mediaPreview = nil
+        refreshMediaLibrary()
     }
 
     /// Loads the full image for one tapped media item into `mediaPreview` (videos and RAW report
@@ -2756,6 +2882,15 @@ final class MonitorModel: ObservableObject {
 
     曝光与优化校准设置受机身模式限制。手机放大仅放大预览，不能提高预览分辨率。
     """
+
+    /// Project homepage (设置 → 帮助与诊断 → 连接帮助).
+    static let projectHomepage = URL(string: "https://github.com/Fontaine-superstar/nikon-monitor-ios")!
+
+    /// Opens the project homepage in Safari. Handed the model's UIKit import so the call site in
+    /// the settings list stays a plain closure.
+    static func openProjectHomepage() {
+        UIApplication.shared.open(projectHomepage)
+    }
 }
 
 import Photos

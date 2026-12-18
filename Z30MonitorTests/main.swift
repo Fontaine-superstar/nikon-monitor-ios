@@ -613,6 +613,43 @@ test("GetStorageInfo dataset parses capacity, free space and label") {
     equal(NikonCamera.flashOn(0x0001), true)
 }
 
+test("dual-slot bodies enumerate both cards and list handles per card") {
+    func u64(_ v: Int64) -> [UInt8] {
+        var out = [UInt8](); var u = UInt64(bitPattern: v)
+        for _ in 0..<8 { out.append(UInt8(truncatingIfNeeded: u)); u >>= 8 }
+        return out
+    }
+    func storage(_ total: Int64, _ free: Int64, _ label: String) -> [UInt8] {
+        join(shorts([0x0003, 0x0002, 0x0000]), u64(total), u64(free), Ptp.ints([100]),
+             string("SD Card"), string(label))
+    }
+    let gb: Int64 = 1024 * 1024 * 1024
+    // Vendor list: card 1 plus a placeholder slot that rejects GetStorageInfo (0x2008).
+    // Standard list: card 1 again (deduplicated) plus card 2 (the vendor list alone omits it).
+    let f = Fake(join(handshake(Ptp.GET_HANDLES),
+                      data(0x9209, 1, Ptp.ints([2, 0x0001_0001, 0x0001_0003])),
+                      data(Ptp.GET_STORAGE_IDS, 2, Ptp.ints([3, 0x0001_0001, 0x0001_0002])),
+                      data(Ptp.GET_STORAGE_INFO, 3, storage(64 * gb, 20 * gb, "CARD-A")),
+                      response(0x2008, 4),
+                      data(Ptp.GET_STORAGE_INFO, 5, storage(128 * gb, 100 * gb, "CARD-B")),
+                      data(Ptp.GET_HANDLES, 6, Ptp.ints([2, 21, 22])),
+                      data(Ptp.GET_HANDLES, 7, Ptp.ints([1, 31]))), 40)
+    let camera = try NikonCamera(session(f), { _ in })
+    let slots = try camera.storages()
+    equal(slots.count, 2)
+    equal(slots.map(\.id), [0x0001_0001, 0x0001_0001 + 1])
+    equal(slots.map(\.info.freeBytes), [20 * gb, 100 * gb])
+    equal(slots.map(\.info.label), ["CARD-A", "CARD-B"])
+    equal(slots[1].info.totalBytes, 128 * gb)
+    // Per-card listing passes that card's storage ID as GetObjectHandles parameter 0.
+    equal(try camera.objectHandles(storage: slots[1].id), [21, 22])
+    equal(f.operation(f.writes.count - 1), Ptp.GET_HANDLES)
+    equal(Ptp.u32(f.writes[f.writes.count - 1], 12), slots[1].id)
+    // Default keeps the all-storages listing (0xFFFFFFFF).
+    equal(try camera.objectHandles(), [31])
+    equal(Ptp.u32(f.writes[f.writes.count - 1], 12), 0xFFFF_FFFF)
+}
+
 test("MovieSpec labels compact recording formats and mode property codes are defined") {
     equal(NikonCamera.MovieSpec(width: 3840, height: 2160, fps: 30).label, "4K 30p")
     equal(NikonCamera.MovieSpec(width: 1920, height: 1080, fps: 60).label, "1080 60p")

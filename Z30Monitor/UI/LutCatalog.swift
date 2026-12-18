@@ -135,11 +135,17 @@ extension Color {
     }
 }
 
-/// Ring-buffer diagnostic log (ported from DiagnosticLog.java): capped, timestamped, no images.
+/// Ring-buffer diagnostic log: capped in memory, timestamped, no images.
 ///
 /// Every line is also appended to `fileURL` inside the app's Documents directory. Combined with
-/// `UIFileSharingEnabled` + `LSSupportsOpeningDocumentsInPlace` in Info.plist, that file is visible
-/// in the Files app under: 我的 iPhone → Nikon Monitor → Nikon Monitor 日志.log
+/// `UIFileSharingEnabled` + `LSSupportsOpeningDocumentsInPlace` in Info.plist, the files are
+/// visible in the Files app under: 我的 iPhone → Nikon Monitor → Nikon Monitor 日志.log
+///
+/// The files on disk are bounded in TOTAL, not only per file: `fileURL` plus up to
+/// `maxArchives` rotated files (`Nikon Monitor 日志.1.log` … `.N.log`) never exceed
+/// `totalBytesLimit` (2 MB). When the current file reaches its share (`fileSizeLimit`), the
+/// oldest archive is deleted, the rest shift up by one, the current file becomes `.1.log`,
+/// and a fresh current file starts. So the log can never occupy more than ~2 MB on the phone.
 final class DiagnosticLog {
     private var lines = [String]()
     private let cap = 400
@@ -150,14 +156,22 @@ final class DiagnosticLog {
 
     /// Persisted log file (Documents directory).
     let fileURL: URL
-    private let maxFileBytes = 2 * 1024 * 1024
+    /// Hard ceiling for the current file and for all archives together.
+    static let totalBytesLimit = 2 * 1024 * 1024
+    static let archiveCount = 4
+    private var maxFileBytes: Int { DiagnosticLog.totalBytesLimit / (DiagnosticLog.archiveCount + 1) }
     private var handle: FileHandle?
     private var fileBytes = 0
 
-    init() {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    init(directory: URL? = nil) {
+        let docs = directory ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         fileURL = docs.appendingPathComponent("Nikon Monitor 日志.log")
         openFile()
+    }
+
+    private func archiveURL(_ index: Int) -> URL {
+        let dir = fileURL.deletingLastPathComponent()
+        return dir.appendingPathComponent("Nikon Monitor 日志.\(index).log")
     }
 
     private func openFile() {
@@ -171,17 +185,50 @@ final class DiagnosticLog {
         _ = try? handle?.seekToEnd()
     }
 
-    /// Rotate to `<name>.1.log` once the file passes 2 MB so it never grows without bound.
+    /// Rotates: drop the oldest archive, shift the others (.N-1 → .N), current → .1, new current.
+    /// Keeps the total bounded (archiveCount archives of <= fileSizeLimit plus the current file).
     private func rollover() {
         try? handle?.close()
         handle = nil
         let fm = FileManager.default
-        let old = fileURL.deletingLastPathComponent().appendingPathComponent("Nikon Monitor 日志.1.log")
-        try? fm.removeItem(at: old)
-        try? fm.moveItem(at: fileURL, to: old)
+        try? fm.removeItem(at: archiveURL(DiagnosticLog.archiveCount))
+        if DiagnosticLog.archiveCount > 1 {
+            for i in stride(from: DiagnosticLog.archiveCount - 1, through: 1, by: -1) {
+                let from = archiveURL(i), to = archiveURL(i + 1)
+                if fm.fileExists(atPath: from.path) {
+                    try? fm.removeItem(at: to)
+                    try? fm.moveItem(at: from, to: to)
+                }
+            }
+        }
+        try? fm.removeItem(at: archiveURL(1))
+        try? fm.moveItem(at: fileURL, to: archiveURL(1))
         fm.createFile(atPath: fileURL.path, contents: Data(), attributes: nil)
         fileBytes = 0
         openFile()
+        // Also enforce the hard total ceiling in case files from older builds were larger.
+        trimArchivesIfNeeded()
+    }
+
+    /// Sums all log files (current + archives) and deletes the oldest archives until the total
+    /// fits under `totalBytesLimit`.
+    private func trimArchivesIfNeeded() {
+        let fm = FileManager.default
+        func size(_ u: URL) -> Int {
+            ((try? fm.attributesOfItem(atPath: u.path))?[.size] as? NSNumber)?.intValue ?? 0
+        }
+        var total = size(fileURL)
+        var sizes = [Int](repeating: 0, count: DiagnosticLog.archiveCount + 1)
+        for i in 1...DiagnosticLog.archiveCount { sizes[i] = size(archiveURL(i)); total += sizes[i] }
+        if total <= DiagnosticLog.totalBytesLimit { return }
+        // Delete from the oldest archive upwards until under the ceiling.
+        for i in stride(from: DiagnosticLog.archiveCount, through: 1, by: -1) where total > DiagnosticLog.totalBytesLimit {
+            if sizes[i] > 0 {
+                try? fm.removeItem(at: archiveURL(i))
+                total -= sizes[i]
+                sizes[i] = 0
+            }
+        }
     }
 
     private func appendToFile(_ text: String) {

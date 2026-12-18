@@ -355,8 +355,11 @@ public final class NikonCamera {
 
     // MARK: - Objects
 
-    public func objectHandles() throws -> [UInt32] {
-        var cursor = Ptp.Cursor(try session.call(Ptp.GET_HANDLES, [0xFFFFFFFF, 0, 0]).requireOk().data)
+    /// `storage` selects the card (slot) to list; the default 0xFFFFFFFF lists every object on
+    /// every card. Dual-slot bodies return handles per storage ID, so passing the ID of one
+    /// slot lists only that card's files (OpenCine `objectHandles(storageID:)`).
+    public func objectHandles(storage: UInt32 = 0xFFFFFFFF) throws -> [UInt32] {
+        var cursor = Ptp.Cursor(try session.call(Ptp.GET_HANDLES, [storage, 0, 0]).requireOk().data)
         return try cursor.handles()
     }
 
@@ -516,6 +519,38 @@ public final class NikonCamera {
         }
         storageDiagnostic = diagnostic + " " + outcomes.joined(separator: " ")
         return best
+    }
+
+    /// One usable storage slot: the card ID plus what `GetStorageInfo` reported for it.
+    public struct StorageSlot: Equatable {
+        public let id: UInt32
+        public let info: StorageInfo
+    }
+
+    /// Every inserted card that answers `GetStorageInfo` (dual-slot bodies return two).
+    ///
+    /// Candidate IDs come from both `GetVendorStorageIDs` (0x9209) and the standard
+    /// `GetStorageIDs` (0x1004), de-duplicated, minus the no-value placeholders; each is then
+    /// validated by `GetStorageInfo`. That is the same enumeration order as OpenCine's
+    /// `usableStorageIDs` — the vendor list alone can omit card 2, and the standard list alone
+    /// can hold placeholder IDs in application mode. Rejected slots are skipped, so an empty
+    /// slot simply does not appear.
+    public func storages() throws -> [StorageSlot] {
+        var candidates: [UInt32] = []
+        if let vendor = try? session.call(Ptp.GET_VENDOR_STORAGE_IDS), vendor.code == Ptp.OK {
+            candidates += NikonCamera.parseStorageIDs(vendor.data)
+        }
+        if let standard = try? session.call(Ptp.GET_STORAGE_IDS), standard.code == Ptp.OK {
+            candidates += NikonCamera.parseStorageIDs(standard.data)
+        }
+        var seen = Set<UInt32>()
+        var slots: [StorageSlot] = []
+        for id in candidates where id != 0 && id != 0xFFFF_FFFF && seen.insert(id).inserted {
+            guard let reply = try? session.call(Ptp.GET_STORAGE_INFO, [id]), reply.code == Ptp.OK,
+                  let info = NikonCamera.parseStorageInfo(reply.data) else { continue }
+            slots.append(StorageSlot(id: id, info: info))
+        }
+        return slots
     }
 
     /// Parses a GetStorageIDs / GetVendorStorageIDs dataset: UInt32 count followed by that many

@@ -87,6 +87,12 @@ struct LandscapeMonitorView: View {
                 }
             }
         }
+        // Span the full screen width. Without this the whole row is inset by the landscape notch
+        // safe area on one side only, so the preview sat ~50 pt off centre (measured on the
+        // simulator: 345 px left vs 195 px right of content at 3x). Both rails ignore the vertical
+        // safe area themselves; here the horizontal one is released so the picture is centred
+        // between them. The rails are 54 / 76 pt wide with centred icons, wider than the notch.
+        .ignoresSafeArea(.container, edges: .horizontal)
         .animation(.easeInOut(duration: 0.18), value: panel)
         .animation(.easeInOut(duration: 0.18), value: model.editingField)
         .animation(.easeInOut(duration: 0.16), value: enlarged)
@@ -127,8 +133,10 @@ struct LandscapeMonitorView: View {
                     let rect = fittedFrameRect(in: proxy.size)
                     ZStack {
                         FrameOverlay(geometry: model.focusGeometry, image: model.currentImage, grid: model.grid,
-                                     mirror: model.mirror, focusVisible: model.hudEnabled, falseColor: model.falseColor,
-                                     splitVisible: splitVisible, splitPos: $model.lutSplitPos,
+                                     mirror: model.mirror,
+                                     focusVisible: model.hudEnabled && model.overlayShown(.afBrackets),
+                                     falseColor: model.falseColor,
+                                     splitVisible: splitVisible && model.overlayShown(.splitHandle), splitPos: $model.lutSplitPos,
                                      onSplitFinished: { model.saveLutSettings() })
                         CompositionOverlay(rect: rect, aspect: model.aspectGuide, level: model.levelEnabled,
                                            crosshair: model.crosshair, centerDot: model.centerDot)
@@ -182,12 +190,17 @@ struct LandscapeMonitorView: View {
     private func chrome(insets: EdgeInsets) -> some View {
         // Hidden by a second tap on the 画面 tab: nothing is drawn so gestures fall through to the
         // live frame (touch focus etc.). The connection prompt stays until a frame arrives.
+        // Independently of that, each of the three overlay items can be switched off for good in
+        // 设置 → 辅助监看; a switched-off item is not rendered at all (not blanked in place).
         let hidden = chromeHidden && model.hasFrame
+        let showTop = model.overlayShown(.topBar)
+        let showTiles = model.overlayShown(.bottomTiles)
+        let showBadges = model.overlayShown(.statusBadges)
         return VStack(spacing: 0) {
-            if !hidden { topBar }
+            if !hidden && showTop { topBar }
             if !model.hasFrame {
                 connectionPrompt.padding(.top, hidden ? 0 : 6)
-            } else if !hidden && (model.frameStalledSeconds != nil || recordingText != nil) {
+            } else if !hidden && showBadges && (model.frameStalledSeconds != nil || recordingText != nil) {
                 HStack(spacing: 6) {
                     if let stalled = model.frameStalledSeconds { stalledBadge(stalled) }
                     if let rec = recordingText { recBadge(rec) }
@@ -196,7 +209,7 @@ struct LandscapeMonitorView: View {
                 .padding(.top, 6)
             }
             Spacer(minLength: 0)
-            if enlarged == nil && !hidden { bottomTiles }
+            if enlarged == nil && !hidden && showTiles { bottomTiles }
         }
         .padding(.horizontal, 6)
         .padding(.top, hidden ? insets.top : insets.top + 6)

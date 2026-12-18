@@ -26,6 +26,32 @@ struct LandscapeMediaView: View {
                         .disabled(!model.connected || model.mediaLoading)
                         .accessibilityLabel("刷新媒体列表")
                     }
+                    // Dual-slot bodies list two cards; show a switcher only when there is a choice.
+                    if model.mediaStorages.count > 1 {
+                        HStack(spacing: 6) {
+                            ForEach(Array(model.mediaStorages.enumerated()), id: \.element.id) { index, slot in
+                                let selected = slot.id == model.mediaStorageId
+                                Button { model.selectMediaStorage(slot.id) } label: {
+                                    Text(MediaStorageChip.title(index: index, slot: slot))
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundColor(selected ? MonitorUI.cyan : MonitorUI.text)
+                                        .lineLimit(1)
+                                        .padding(.horizontal, 10).frame(height: 26)
+                                        .background(
+                                            Capsule().fill(selected ? MonitorUI.cyan.opacity(0.18) : Color.white.opacity(0.07))
+                                        )
+                                        .overlay(
+                                            Capsule().stroke(selected ? MonitorUI.cyan.opacity(0.7) : Color.white.opacity(0.15), lineWidth: 1)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(model.mediaLoading)
+                                .accessibilityLabel("存储卡 \(index + 1)：\(slot.info.label)")
+                                .accessibilityAddTraits(selected ? .isSelected : [])
+                            }
+                            Spacer(minLength: 0)
+                        }
+                    }
                     if model.mediaItems.isEmpty && !model.mediaLoading {
                         Spacer()
                         Text(model.connected ? "存储卡中没有可显示的文件" : "连接相机后可浏览存储卡中的图像")
@@ -55,6 +81,15 @@ struct LandscapeMediaView: View {
             }
         }
         .onAppear { if model.mediaItems.isEmpty { model.refreshMediaLibrary() } }
+    }
+}
+
+/// Short label for a card-slot switch chip: "卡 1", plus the volume label when the body reports
+/// one (e.g. "卡 1 · NIKON Z 256GB").
+enum MediaStorageChip {
+    static func title(index: Int, slot: NikonCamera.StorageSlot) -> String {
+        let label = slot.info.label.trimmingCharacters(in: .whitespacesAndNewlines)
+        return label.isEmpty ? "卡 \(index + 1)" : "卡 \(index + 1) · \(label)"
     }
 }
 

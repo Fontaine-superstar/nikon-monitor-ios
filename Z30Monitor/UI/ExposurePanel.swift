@@ -59,7 +59,11 @@ struct TopBarEditPopup: View {
         }
         .frame(width: popupWidth, alignment: .leading)
         .frame(maxHeight: .infinity)
-        .background(PopupBackdrop())
+        // Liquid Glass like the top bar and the bottom tiles: native `.glassEffect` on iOS 26
+        // (tinted dark so white type stays readable over any picture), the frosted fallback on
+        // older systems. Square corners: this is a full-height column docked to the trailing edge,
+        // not a floating card, so the left hairline below still reads as its edge.
+        .liquidGlass(tint: MonitorGlass.rail.opacity(0.55), cornerRadius: 0)
         .overlay(alignment: .leading) { Rectangle().fill(Color.white.opacity(0.14)).frame(width: 1) }
         .environment(\.colorScheme, .dark)
         .accessibilityAddTraits(.isModal)

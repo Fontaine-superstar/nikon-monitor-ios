@@ -157,6 +157,17 @@
 
 ---
 
+## 参考与来源
+
+本项目的部分逻辑参考了开源项目 [zhangyule0/z30monitor](https://github.com/zhangyule0/z30monitor)（Android 版），部分代码引用了开源项目 [OpenZCine](https://github.com/erik-sutton95/OpenZCine)（含其 OpenCine 核心库），包括：示波器采样（波形图 / 直方图的密度采样与显示）、峰值对焦检测、伪色分带、白平衡微调编码、连拍检测流程等。在此向两个项目的作者致谢。
+
+- z30monitor：https://github.com/zhangyule0/z30monitor
+- OpenZCine：https://github.com/erik-sutton95/OpenZCine
+
+其余代码为本项目的 Swift 实现。
+
+---
+
 内置的 43 款 3D LUT 中包含以下开源与社区创作资产，完整来源与授权见 [`Z30Monitor/Resources/LUTs/`](Z30Monitor/Resources/LUTs/) 目录内的三份 `NOTICE` 文件：
 
 - **富士 X-Trans III 胶片模拟 LUT**（Classic Chrome / PRO Neg. Hi / Velvia / PROVIA / ACROS / ACROS+R）及其他胶片模拟：来自 [YahiaAngelo/Film-Luts](https://github.com/YahiaAngelo/Film-Luts)，底层按 **CC BY-SA 4.0** 授权。

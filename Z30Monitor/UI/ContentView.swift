@@ -15,7 +15,6 @@ struct ContentView: View {
     @StateBox private var pickingLut = false
     @StateBox private var showDiagnostics = false
     @StateBox private var showReadings = false
-    @StateBox private var showHelp = false
     @StateBox private var confirmDisconnect = false
     @StateBox private var confirmRemote = false
     @StateBox private var confirmProtection = false
@@ -51,6 +50,21 @@ struct ContentView: View {
         .onAppear {
             model.appWillEnterForeground()
             let logModel = model
+            #if DEBUG
+            // Screenshot aids for UI work (simctl cannot synthesise touches). Debug builds only.
+            //   -debugPage settings|media      opens that page ~1 s after launch
+            //   -debugOpenEditPopup iso        opens that top-bar cell's edit popup ~1.5 s after launch
+            let args = ProcessInfo.processInfo.arguments
+            if let i = args.firstIndex(of: "-debugPage"), i + 1 < args.count,
+               let target = MonitorPage(rawValue: args[i + 1]) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { page = target }
+            }
+            if let i = args.firstIndex(of: "-debugOpenEditPopup"),
+               i + 1 < args.count,
+               let field = CameraReadout.allCases.first(where: { String(describing: $0) == args[i + 1] }) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { model.loadProperty(field) }
+            }
+            #endif
             mic.logHandler = { [weak logModel] text in
                 DispatchQueue.main.async { logModel?.log.add(text) }
             }
@@ -84,7 +98,7 @@ struct ContentView: View {
     private func settingsEnvironment<V: View>(_ view: V) -> some View {
         view
             .environment(\.openDiagnostics, { showDiagnostics = true })
-            .environment(\.openHelp, { showHelp = true })
+            .environment(\.openHomepage, { MonitorModel.openProjectHomepage() })
             .environment(\.openReadings, { showReadings = true })
             .environment(\.askDisconnect, { confirmDisconnect = true })
             .environment(\.askRemote, { confirmRemote = true })
@@ -117,7 +131,6 @@ struct ContentView: View {
         remoteAlert
         protectionAlert
         cameraAlert
-        helpSheet
         readingsSheet
     }
 
@@ -148,16 +161,6 @@ struct ContentView: View {
         EmptyView().alert("相机提示", isPresented: Binding(get: { model.alert != nil }, set: { if !$0 { model.alert = nil } })) {
             Button("知道了") { model.alert = nil }
         } message: { Text(model.alert?.message ?? "") }
-    }
-
-    private var helpSheet: some View {
-        EmptyView().sheet(isPresented: $showHelp) {
-            NavigationStack {
-                ScrollView { Text(MonitorModel.helpText).font(.system(size: 13)).foregroundColor(MonitorUI.text).padding(16) }
-                    .navigationTitle("连接 Z30").navigationBarTitleDisplayMode(.inline)
-                    .toolbar { ToolbarItem(placement: .confirmationAction) { Button("知道了") { showHelp = false } } }
-            }.preferredColorScheme(.dark)
-        }
     }
 
     private var readingsSheet: some View {
@@ -205,13 +208,13 @@ private struct ReadingRow: View {
 
 /// Environment actions so the sheet can trigger root-level alerts/sheets without owning them.
 private struct OpenDiagnosticsKey: EnvironmentKey { static let defaultValue: (() -> Void)? = nil }
-private struct OpenHelpKey: EnvironmentKey { static let defaultValue: (() -> Void)? = nil }
+private struct OpenHomepageKey: EnvironmentKey { static let defaultValue: (() -> Void)? = nil }
 private struct OpenReadingsKey: EnvironmentKey { static let defaultValue: (() -> Void)? = nil }
 private struct AskDisconnectKey: EnvironmentKey { static let defaultValue: (() -> Void)? = nil }
 private struct AskRemoteKey: EnvironmentKey { static let defaultValue: (() -> Void)? = nil }
 extension EnvironmentValues {
     var openDiagnostics: (() -> Void)? { get { self[OpenDiagnosticsKey.self] } set { self[OpenDiagnosticsKey.self] = newValue } }
-    var openHelp: (() -> Void)? { get { self[OpenHelpKey.self] } set { self[OpenHelpKey.self] = newValue } }
+    var openHomepage: (() -> Void)? { get { self[OpenHomepageKey.self] } set { self[OpenHomepageKey.self] = newValue } }
     var openReadings: (() -> Void)? { get { self[OpenReadingsKey.self] } set { self[OpenReadingsKey.self] = newValue } }
     var askDisconnect: (() -> Void)? { get { self[AskDisconnectKey.self] } set { self[AskDisconnectKey.self] = newValue } }
     var askRemote: (() -> Void)? { get { self[AskRemoteKey.self] } set { self[AskRemoteKey.self] = newValue } }
@@ -223,7 +226,7 @@ struct SettingsSheet: View {
     @EnvironmentObject var model: MonitorModel
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openDiagnostics) private var openDiagnostics
-    @Environment(\.openHelp) private var openHelp
+    @Environment(\.openHomepage) private var openHomepage
     @Environment(\.openReadings) private var openReadings
     @Environment(\.askDisconnect) private var askDisconnect
     @Environment(\.askRemote) private var askRemote
@@ -234,7 +237,39 @@ struct SettingsSheet: View {
 
     var body: some View {
         NavigationStack {
-            List {
+            settingsContent
+        }
+        .preferredColorScheme(.dark)
+        .presentationDetents([.large])
+        .presentationDragIndicator(.visible)
+    }
+
+    #if DEBUG
+    /// Screenshot aid: `-debugPage settings -debugScrollBottom` starts the list scrolled to its end
+    /// so the lower sections can be captured without a swipe. Debug builds only. The reader has to
+    /// wrap the list itself (a proxy from a `.background` does not see the scroll container).
+    private var settingsContent: some View {
+        ScrollViewReader { proxy in
+            settingsList.onAppear {
+                // Anchors: `-debugScrollBottom` → end of the list, `-debugScrollTo <id>` → that id.
+                let args = ProcessInfo.processInfo.arguments
+                var target: String? = args.contains("-debugScrollBottom") ? "settings.end" : nil
+                if let i = args.firstIndex(of: "-debugScrollTo"), i + 1 < args.count { target = args[i + 1] }
+                if let target = target {
+                    // The list has no height yet at onAppear; wait for layout.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                        withAnimation { proxy.scrollTo(target, anchor: .top) }
+                    }
+                }
+            }
+        }
+    }
+    #else
+    private var settingsContent: some View { settingsList }
+    #endif
+
+    private var settingsList: some View {
+        List {
                 Section("监看显示") {
                     Toggle("HUD 信息条", isOn: $model.hudEnabled)
                     Toggle("镜像显示", isOn: $model.mirror)
@@ -253,6 +288,22 @@ struct SettingsSheet: View {
                         ForEach([85, 90, 95, 100], id: \.self) { Text("\($0)%").tag($0) }
                     }
                     Toggle("伪色", isOn: $model.falseColor)
+                }
+                Section {
+                    // Each switch removes the whole item from the live picture (not rendered at all);
+                    // independent of the 画面 tab's tap-to-hide, which only blanks them temporarily.
+                    ForEach(MonitorModel.OverlayItem.allCases) { item in
+                        Toggle(isOn: Binding(get: { model.overlayShown(item) }, set: { _ in model.toggleOverlay(item) })) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(item.title)
+                                Text(item.subtitle).font(.system(size: 11)).foregroundColor(MonitorUI.secondaryText)
+                            }
+                        }
+                    }
+                } header: {
+                    Text("画面元素").id("settings.overlays")
+                } footer: {
+                    Text("关闭后该项不再绘制在监看画面上。出图后再次点按“画面”页可临时隐藏全部元素。")
                 }
                 Section("相机") {
                     if model.connected {
@@ -279,26 +330,23 @@ struct SettingsSheet: View {
                     }
                 }
                 Section("帮助与诊断") {
-                    Button("连接帮助") { openHelp?() }
+                    Button("连接帮助") { openHomepage?() }
                     Button("查看诊断记录") { openDiagnostics?() }
                 }
                 Section {
-                    Text("Nikon Monitor 1.0.4 · iOS\n基于 zhangyule0/z30monitor（PTP 协议核心）")
+                    Text("Nikon Monitor 1.0.4 · iOS\n部分逻辑参考 zhangyule0/z30monitor\n部分代码引用 OpenZCine")
                         .font(.system(size: 12)).foregroundColor(MonitorUI.secondaryText)
+                        .id("settings.end")
                 }
-            }
-            .scrollContentBackground(.hidden)
-            .background(MonitorUI.bg)
-            .onAppear { model.refreshFlash() }
-            .navigationTitle("设置").navigationBarTitleDisplayMode(.inline)
-            .toolbarColorScheme(.dark, for: .navigationBar)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) { Button("完成") { close() } }
-            }
         }
-        .preferredColorScheme(.dark)
-        .presentationDetents([.large])
-        .presentationDragIndicator(.visible)
+        .scrollContentBackground(.hidden)
+        .background(MonitorUI.bg)
+        .onAppear { model.refreshFlash() }
+        .navigationTitle("设置").navigationBarTitleDisplayMode(.inline)
+        .toolbarColorScheme(.dark, for: .navigationBar)
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) { Button("完成") { close() } }
+        }
     }
 
     private func close() {
