@@ -112,12 +112,48 @@ public struct LiveFrame {
             || left + Double(viewWidth) > Double(width) + 0.5 || top + Double(viewHeight) > Double(height) + 0.5 {
             return nil
         }
-        let afWidth = hasBox ? u16(box) : 0, afHeight = hasBox ? u16(box + 2) : 0
-        let afX = hasBox ? u16(box + 4) : 0, afY = hasBox ? u16(box + 6) : 0
-        if afWidth <= 0 || afWidth > width / 2 || afHeight <= 0 || afHeight > height / 2
-            || afX <= 0 || afX >= width || afY <= 0 || afY >= height { return nil }
+        // Header `hasBox` is the count byte (44). Some bodies keep the Wide custom area C1/C2
+        // box in slot 0 with a count of zero/unknown; the four size/centre fields themselves are
+        // still valid. Do not discard it solely because the count byte is 0. A genuinely empty
+        // slot has zeros and is rejected by validFocusBox. Other slots/subject boxes are unused.
+        let afWidth = u16(box), afHeight = u16(box + 2), afX = u16(box + 4), afY = u16(box + 6)
+        // A custom Wide area C1/C2 box may be much larger than the old small-area cap of one
+        // half of the sensor, and it may touch a frame edge. Those are valid AF boxes, not
+        // corrupt data: reject only impossible values/positions, then clamp the drawn box to
+        // the sensor frame. The previous half-frame width limit rejected the header's box and
+        // returned nil for the whole Focus, which disabled both the AF overlay and touch coordinates.
+        guard hasBox || (afWidth > 0 && afHeight > 0) else { return nil }
+        guard let validBox = LiveFrame.validFocusBox(width: width, height: height,
+                                                     boxWidth: afWidth, boxHeight: afHeight,
+                                                     boxX: afX, boxY: afY) else { return nil }
         return Focus(width: width, height: height, viewWidth: viewWidth, viewHeight: viewHeight,
-                     boxWidth: afWidth, boxHeight: afHeight, boxX: afX, boxY: afY, left: left, top: top, focused: focused)
+                     boxWidth: validBox.width, boxHeight: validBox.height,
+                     boxX: validBox.x, boxY: validBox.y, left: left, top: top, focused: focused)
+    }
+
+    /// Validates and clamps an AF box reported in sensor coordinates. Wide custom areas C1/C2
+    /// can occupy most of the frame (the old width/height <= sensor/2 rule discarded them).
+    /// A malformed / zero-size box still returns nil. A box touching or crossing an edge is
+    /// clipped to the sensor rectangle. Interior coordinates and full-width boxes both map with
+    /// the same coordinate mapping, so touch-focus uses the rounded half of the real box size.
+    public static func validFocusBox(width: Int, height: Int, boxWidth: Int, boxHeight: Int,
+                                     boxX: Int, boxY: Int) -> (width: Int, height: Int, x: Int, y: Int)? {
+        guard width >= 32, height >= 32, width <= 16384, height <= 16384,
+              boxWidth > 0, boxHeight > 0, boxX >= 0, boxX <= width, boxY >= 0, boxY <= height
+        else { return nil }
+        let w = min(boxWidth, width), h = min(boxHeight, height)
+        guard w > 0, h > 0 else { return nil }
+        // Keep the reported centre whenever possible, clipping only the overflowing side(s).
+        let minX = boxX - w / 2, maxX = boxX + w / 2
+        let minY = boxY - h / 2, maxY = boxY + h / 2
+        let clippedX = minX < 0 || maxX > width
+        let clippedY = minY < 0 || maxY > height
+        var cx = boxX, cy = boxY
+        if clippedX { cx = min(max(w / 2, boxX), width - (w - w / 2)) }
+        if clippedY { cy = min(max(h / 2, boxY), height - (h - h / 2)) }
+        // A wholly out-of-frame box is invalid even after clamping.
+        if cx - w / 2 >= width || cx + w / 2 <= 0 || cy - h / 2 >= height || cy + h / 2 <= 0 { return nil }
+        return (w, h, cx, cy)
     }
 
     /// Sensor-frame geometry reported in the Nikon live-view header; used to map taps to AF coordinates.
@@ -129,6 +165,32 @@ public struct LiveFrame {
 
         public func cameraX(_ normalized: Float) -> Int { Focus.coordinate(left, viewWidth, width, boxWidth, normalized) }
         public func cameraY(_ normalized: Float) -> Int { Focus.coordinate(top, viewHeight, height, boxHeight, normalized) }
+
+        /// Initializer for the header geometry path (kept explicit because the metadata fallback
+        /// below adds another initializer).
+        public init(width: Int, height: Int, viewWidth: Int, viewHeight: Int,
+                    boxWidth: Int, boxHeight: Int, boxX: Int, boxY: Int,
+                    left: Double, top: Double, focused: Bool) {
+            self.width = width; self.height = height
+            self.viewWidth = viewWidth; self.viewHeight = viewHeight
+            self.boxWidth = boxWidth; self.boxHeight = boxHeight; self.boxX = boxX; self.boxY = boxY
+            self.left = left; self.top = top; self.focused = focused
+        }
+
+        /// Fallback for bodies where the 16/18/20/24/48 legacy block does not parse (for
+        /// example custom Wide-C1/C2 layouts) while the NikonLiveMetadata box array is valid.
+        /// Supplies the same Focus geometry for AF drawing and for ChangeAfArea coordinates.
+        public init?(metadata width: Int, height: Int, boxCenterX: Int, boxCenterY: Int,
+                     boxWidth: Int, boxHeight: Int, focused: Bool) {
+            guard let box = LiveFrame.validFocusBox(width: width, height: height, boxWidth: boxWidth,
+                                                    boxHeight: boxHeight, boxX: boxCenterX, boxY: boxCenterY)
+            else { return nil }
+            self.width = width; self.height = height
+            self.viewWidth = width; self.viewHeight = height
+            self.boxWidth = box.width; self.boxHeight = box.height
+            self.boxX = box.x; self.boxY = box.y
+            self.left = 0; self.top = 0; self.focused = focused
+        }
 
         private static func coordinate(_ start: Double, _ extent: Int, _ size: Int, _ box: Int, _ normalized: Float) -> Int {
             let half = box / 2

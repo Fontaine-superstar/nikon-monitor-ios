@@ -79,6 +79,13 @@ public enum Ptp {
         /// MovieFileType (codec / bit depth / container).
         public static let movieFileType: UInt16 = 0xD0AF
         /// Photo / movie white balance mode enums (0x5005 / 0xD23A).
+        /// Focus mode (stills settable 0xD061, movie 0xD1FA) and AF-area (stills 0xD05D; older
+        /// bodies 0x501C; movie 0xD1F8). Codes/labels follow OpenCine PTPCameraProperties.
+        public static let focusMode: UInt16 = 0xD061
+        public static let movieFocusMode: UInt16 = 0xD1FA
+        public static let focusArea: UInt16 = 0xD05D
+        public static let focusAreaLegacy: UInt16 = 0x501C
+        public static let movieFocusArea: UInt16 = 0xD1F8
         public static let whiteBalance: UInt16 = 0x5005
         public static let movieWhiteBalance: UInt16 = 0xD23A
     }
@@ -367,7 +374,7 @@ public enum Ptp {
             let lower = name.lowercased()
             if lower.hasSuffix(".jpg") || lower.hasSuffix(".jpeg") { return "image/jpeg" }
             if lower.hasSuffix(".heif") || lower.hasSuffix(".heic") { return "image/heif" }
-            if lower.hasSuffix(".nef") { return "image/x-nikon-nef" }
+            if lower.hasSuffix(".nef") || lower.hasSuffix(".nrw") { return "image/x-nikon-nef" }
             if lower.hasSuffix(".mp4") { return "video/mp4" }
             if lower.hasSuffix(".mov") { return "video/quicktime" }
             return nil
@@ -461,6 +468,88 @@ public enum Ptp {
             values.reserveCapacity(Int(intervals) + 1)
             for i in 0...intervals { values.append(min + i * step) }
             return values
+        }
+    }
+
+    /// Descriptor for a 4-byte extended Nikon property (`0x0001_Dxxx`, GetDevicePropDescEx
+    /// 0x943A). Same value/data-phase layout as standard PTP after the 32-bit property code;
+    /// this parser mirrors OpenCine `NikonCapabilityScan.parse(data:code:extended:)` and also
+    /// accepts a 16-bit code when the body answers that way. Media sensitivity (0x0001D070) is
+    /// one such property. The returned ordinary Property carries the decoded value/enums.
+    public struct ExtendedProperty {
+        public let property: Property?
+        public let code: UInt32
+        public let type: UInt16
+        public let writable: Bool
+        public let value: Int64
+        public let choices: [Int64]
+        public let range: Bool
+
+        public init(_ data: [UInt8], code expected: UInt32) throws {
+            // Try a 4-byte code first, then a 2-byte code if the camera answered the PIMA
+            // layout. Only accept replies naming the property we asked for.
+            var result: Property? = nil
+            var foundCode: UInt32 = expected
+            var foundType: UInt16 = 0
+            var foundWritable = false
+            var foundValue: Int64 = 0
+            var foundChoices: [Int64] = []
+            var foundRange = false
+            let widths: [Int] = expected > 0xFFFF ? [4, 2] : [2, 4]
+            for width in widths {
+                var c = Cursor(data)
+                do {
+                    let reported: UInt32 = width == 4 ? try c.u32() : UInt32(try c.u16())
+                    guard reported == expected else { continue }
+                    let type = UInt16(try c.u16())
+                    let getSet = try c.u8()
+                    guard getSet <= 1 else { continue }
+                    _ = try Ptp.scalar(&c, type) // default
+                    let value = try Ptp.scalar(&c, type)
+                    let form = try c.u8()
+                    var choices: [Int64] = []
+                    var range = false
+                    var minV: Int64 = 0, maxV: Int64 = 0, step: Int64 = 0
+                    if form == 1 {
+                        range = true
+                        minV = try Ptp.scalar(&c, type); maxV = try Ptp.scalar(&c, type); step = try Ptp.scalar(&c, type)
+                    } else if form == 2 {
+                        let n = Int(try c.u16())
+                        guard n <= 2048 else { throw PtpError.tooManyChoices }
+                        for _ in 0..<n { choices.append(try Ptp.scalar(&c, type)) }
+                    } else if form != 0 { throw PtpError.unknownPropertyForm }
+                    guard c.remaining == 0 else { continue }
+                    // Build a normal Property from reconstructed descriptor bytes (16-bit code).
+                    var bytes = [UInt8]()
+                    Ptp.appendUInt16(&bytes, UInt16(truncatingIfNeeded: expected))
+                    Ptp.appendUInt16(&bytes, type)
+                    bytes.append(UInt8(getSet))
+                    bytes += try Ptp.scalarBytes(type, value) // default placeholder
+                    bytes += try Ptp.scalarBytes(type, value)
+                    bytes.append(UInt8(form))
+                    if range {
+                        bytes += try Ptp.scalarBytes(type, minV)
+                        bytes += try Ptp.scalarBytes(type, maxV)
+                        bytes += try Ptp.scalarBytes(type, step)
+                    } else if form == 2 {
+                        Ptp.appendUInt16(&bytes, UInt16(choices.count))
+                        for v in choices { bytes += try Ptp.scalarBytes(type, v) }
+                    }
+                    guard let built = try? Property(bytes), built.code == UInt16(truncatingIfNeeded: expected) else { continue }
+                    result = built
+                    foundCode = reported; foundType = type; foundWritable = getSet == 1
+                    foundValue = value; foundChoices = choices; foundRange = range
+                    break
+                } catch { continue }
+            }
+            guard let result else { throw PtpError.unknownPropertyForm }
+            self.property = result; self.code = foundCode; self.type = foundType
+            self.writable = foundWritable; self.value = foundValue; self.choices = foundChoices; self.range = foundRange
+            _ = result
+        }
+        public init(code: UInt32, type: UInt16, writable: Bool, value: Int64, choices: [Int64] = [], range: Bool = false) {
+            self.code = code; self.type = type; self.writable = writable; self.value = value
+            self.choices = choices; self.range = range; self.property = nil
         }
     }
 

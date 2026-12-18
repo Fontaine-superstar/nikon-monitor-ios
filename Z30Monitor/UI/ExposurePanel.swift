@@ -16,7 +16,7 @@ struct TopBarEditPopup: View {
 
     private var isWB: Bool { field == .whiteBalance }
     private var hasDriveExtras: Bool { field == .release && !model.driveExtras.isEmpty }
-    private var popupWidth: CGFloat { isWB ? 318 : (hasDriveExtras ? 306 : 150) }
+    private var popupWidth: CGFloat { isWB ? 350 : (hasDriveExtras ? 338 : 170) }
 
     /// Column caption above the dial (the drive popup labels its two columns).
     private var columnTitle: String? {
@@ -37,7 +37,7 @@ struct TopBarEditPopup: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 statusFooter
             }
-            .frame(width: isWB ? 123 : 150)
+            .frame(width: isWB ? 150 : 170)
             if isWB {
                 Rectangle().fill(Color.white.opacity(0.10)).frame(width: 1)
                 WhiteBalanceTuningView()
@@ -52,21 +52,21 @@ struct TopBarEditPopup: View {
                             .frame(maxHeight: .infinity)
                     }
                 }
-                .frame(width: 146)
+                .frame(width: 156)
                 .padding(.horizontal, 4)
                 .padding(.vertical, 6)
             }
         }
         .frame(width: popupWidth, alignment: .leading)
         .frame(maxHeight: .infinity)
-        // Liquid Glass like the top bar and the bottom tiles: native `.glassEffect` on iOS 26
-        // (tinted dark so white type stays readable over any picture), the frosted fallback on
-        // older systems. Square corners: this is a full-height column docked to the trailing edge,
-        // not a floating card, so the left hairline below still reads as its edge.
-        .liquidGlass(tint: MonitorGlass.rail.opacity(0.55), cornerRadius: 0)
-        .overlay(alignment: .leading) { Rectangle().fill(Color.white.opacity(0.14)).frame(width: 1) }
+        // The same floating Liquid Glass card as 画幅参考: rounded corners, real native
+        // material, no edge-to-edge docked strip and no painted dark backdrop.
+        .liquidGlass(cornerRadius: 22)
+        .shadow(color: .black.opacity(0.22), radius: 14, y: 4)
+        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
         .environment(\.colorScheme, .dark)
         .accessibilityAddTraits(.isModal)
+        .onTapGesture { }
     }
 
     @ViewBuilder private var dialArea: some View {
@@ -77,6 +77,10 @@ struct TopBarEditPopup: View {
                          enabled: model.exposureEditable && !model.busy) { index in
                 if model.connected { model.writeSelected(index) } else { model.standbySelect(index) }
             }
+            // Fresh dial state for a different field. Without this, a long option list left
+            // `position` at a high index when the next field (防抖 has two entries) reused the
+            // same view identity, which made the ruler render out of range before onChange reset.
+            .id(model.editingField)
         }
     }
 
@@ -125,8 +129,9 @@ struct TopBarEditPopup: View {
     }
 }
 
-/// Second-column dial in the drive popup: 速度设置 / 连拍张数 read from the body's continuous-drive
-/// properties. Dragging / releasing commits immediately, like the other p1 dials.
+/// Second-column dial in the drive popup: 速度设置 read from the body's continuous-drive
+/// property. Dragging / releasing commits immediately, like the other p1 dials. 连拍张数 is no
+/// longer offered: a held shutter runs until the finger lifts.
 struct DriveExtraDial: View {
     @EnvironmentObject var model: MonitorModel
     let extra: MonitorModel.DriveExtra
@@ -142,6 +147,7 @@ struct DriveExtraDial: View {
                          enabled: !model.busy) { index in
                 model.writeDriveExtra(extra.code, index: index)
             }
+            .id(extra.code)
         }
     }
 }
@@ -255,8 +261,15 @@ struct ExposureDial: View {
         }
     }
 
-    private var candidate: Int { Int(position.rounded()) }
-    private func clamp(_ v: Double) -> Double { max(0, min(Double(options.count - 1), v)) }
+    /// Always within `options`. SwiftUI evaluates the body after `options` was replaced but
+    /// before `onChange(of: selected)` resets `position`, so an unclamped candidate (or the
+    /// accessibility label below) indexed past the new, shorter list and could crash when
+    /// opening 防抖 / switching fields. Clamp for display as well as for gestures.
+    private var candidate: Int {
+        guard !options.isEmpty else { return 0 }
+        return min(max(Int(position.rounded()), 0), options.count - 1)
+    }
+    private func clamp(_ v: Double) -> Double { max(0, min(Double(max(0, options.count - 1)), v)) }
 }
 
 /// White-balance extras shown inside the p1 popup while 白平衡 is being edited:

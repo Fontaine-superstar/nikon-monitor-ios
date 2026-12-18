@@ -18,8 +18,8 @@ struct LutPickerPopup: View {
     @StateBox private var confirmRemove = false
     @StateBox private var userEntries: [LutLibrary.Entry] = []
 
-    private let nameWidth: CGFloat = 124
-    private let stripWidth: CGFloat = 58
+    private let nameWidth: CGFloat = 146
+    private let stripWidth: CGFloat = 62
     private let rowHeight: CGFloat = 50
     private var totalWidth: CGFloat { nameWidth + stripWidth }
 
@@ -33,7 +33,7 @@ struct LutPickerPopup: View {
         ScrollViewReader { proxy in
             ScrollView(.vertical, showsIndicators: false) {
                 LazyVStack(spacing: 0) {
-                    row(id: LutPreset.identityID, title: "恒等校准", swatch: MonitorGlass.cyan,
+                    row(id: LutPreset.identityID, title: "无", swatch: MonitorGlass.cyan,
                         thumbKey: LutPreset.identityID, active: model.activeLut?.id == LutPreset.identityID) {
                         model.loadIdentityLut(showPanel: false)
                     }
@@ -62,12 +62,17 @@ struct LutPickerPopup: View {
         }
         .frame(width: totalWidth)
         .frame(maxHeight: .infinity)
-        .background(LutStripBackdrop(nameWidth: nameWidth, stripWidth: stripWidth))
-        .overlay(alignment: .leading) { Rectangle().fill(Color.white.opacity(0.14)).frame(width: 1) }
-        .overlay(alignment: .bottomTrailing) { importMenu.padding(6) }
-        .contentShape(Rectangle())
+        // Clear system glass card with rounded corners, matching 画幅参考 and the dial popups.
+        // Only the perforation dots are decoration; there is no dark panel or material behind.
+        .background(LutStripPerforations(nameWidth: nameWidth, stripWidth: stripWidth))
+        .liquidGlass(cornerRadius: 22)
+        .shadow(color: .black.opacity(0.22), radius: 14, y: 4)
+        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .overlay(alignment: .bottomTrailing) { importMenu.padding(8) }
+        .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
         .environment(\.colorScheme, .dark)
         .accessibilityAddTraits(.isModal)
+        .onTapGesture { }
         .onAppear {
             LutThumbnailStore.shared.warmUp()
             userEntries = model.lutLibrary.entries()
@@ -179,23 +184,15 @@ struct LutPickerPopup: View {
     }
 }
 
-/// Dark translucent p2 backdrop: frosted veil over the preview plus the darker filmstrip column
-/// with twin columns of perforation holes.
-private struct LutStripBackdrop: View {
+/// Decorative filmstrip perforations on the clear Liquid Glass; no material or dark backing.
+private struct LutStripPerforations: View {
     let nameWidth: CGFloat
     let stripWidth: CGFloat
 
     var body: some View {
-        ZStack {
-            Rectangle().fill(.ultraThinMaterial).environment(\.colorScheme, .dark)
-            Rectangle().fill(Color.white.opacity(0.04))
-            Rectangle().fill(Color.black.opacity(0.34))
-            HStack(spacing: 0) {
-                Color.clear.frame(width: nameWidth)
-                FilmstripPerforations()
-                    .frame(width: stripWidth)
-                    .background(Color.black.opacity(0.26))
-            }
+        HStack(spacing: 0) {
+            Color.clear.frame(width: nameWidth)
+            FilmstripPerforations().frame(width: stripWidth)
         }
     }
 }
@@ -246,7 +243,7 @@ struct LutCreditsSheet: View {
                 Text(LutCredits.body).font(.system(size: 12)).foregroundColor(MonitorUI.text).padding(16)
                     .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
             }
-            .background(MonitorUI.bg).navigationTitle("内置 LUT 来源与授权（43 款）").navigationBarTitleDisplayMode(.inline)
+            .background(MonitorUI.bg).navigationTitle("内置 LUT 来源与授权（46 款）").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("返回") { dismiss() } } }
         }.preferredColorScheme(.dark)
     }
@@ -267,7 +264,10 @@ enum LutCredits {
     尼康 Z 质感增强、日系 400H、落日暖橙、蓝调夜色、复古鎏金、明快鲜彩、冷调院线、电影绿、青橙电影。
     https://github.com/OpenShot/openshot-qt
 
+    4. 技术 Log → Rec.709 还原 LUT（3 款，本应用按公开曲线与矩阵生成，非厂商创意 LUT、非逐机实测校准）
+    N-Log、Log3G10、S-Log3。菜单只显示原始 Log 色彩空间；对应的技术 LUT 将各 Log 色彩空间转换为 Rec.709 供监看。曲线/矩阵参考 Nikon N-Log Specification 1.0.0、RED 915-0187 Rev C、Sony S-Log3 公开公式，沿用 OpenCine 的 N-Log / Log3G10 系数。
+
     4. 本应用原创 SDR 预设（15 款，非相机厂商官方 LUT）
-    柔白人像、清冷透白、蜜桃粉白、日系空气感、德味浓郁（徕卡风格）、柔暖人像、清透风景、ASTIA 柔和、PRO Neg. Std、ETERNA 电影、L.ClassicNeo、松下 L.Mono D、GR 负片、GR 正片、GR 高反差黑白，以及内置数学恒等校准表。
+    柔白人像、清冷透白、蜜桃粉白、日系空气感、德味浓郁（徕卡风格）、柔暖人像、清透风景、ASTIA 柔和、PRO Neg. Std、ETERNA 电影、L.ClassicNeo、松下 L.Mono D、GR 负片、GR 正片、GR 高反差黑白，以及内置「无」（数学恒等校准表）。
     """
 }

@@ -1,3 +1,4 @@
+import CoreImage
 import Foundation
 import SwiftUI
 import Combine
@@ -81,16 +82,33 @@ final class MonitorModel: ObservableObject {
     @Published var statusTitle = ""
     @Published var statusDetail = ""
     @Published var cameraModel = "相机"
+
+    // MARK: - Camera connection information (Settings → 相机连接信息)
+
+    /// Identity reported by the body's PTP GetDeviceInfo at connect time. Cleared on disconnect or
+    /// when the connection drops, so the Settings screen never shows stale device data.
+    @Published var cameraManufacturer = ""
+    @Published var cameraFirmwareVersion = ""
+    @Published var cameraPtpOperations: Set<UInt16> = []
+    @Published var cameraPtpProperties: Set<UInt16> = []
+    /// "USB" while a live camera session is attached; empty when disconnected.
+    @Published var cameraTransportName = ""
+    /// When the current camera session became ready (local time).
+    @Published var cameraConnectedAt: Date?
     @Published var connected = false
     @Published var connecting = false
     /// True when iOS denied ImageCaptureCore camera access; the center card then offers Settings.
     @Published var cameraDenied = false
     @Published var busy = false
-    @Published var rapidActive = false
+    /// Identifies the operation that owns `busy`. A late completion from an older action (for
+    /// example a write followed immediately by opening another field) must never clear the busy
+    /// gate owned by the newer action; otherwise two PTP transactions could overlap on the one
+    /// session. Main thread only.
+    private var busyToken: UInt64 = 0
     /// True once a live camera frame has arrived (live view is producing frames).
     @Published var hasFrame = false
     /// True while the bundled standby photo is shown in the frame area (launch, disconnected,
-    /// after EndLive, protection transfer).
+    /// after EndLive).
     @Published var standby = false
     /// True from a successful StartLive until EndLive / disconnect; drives the top prompt.
     @Published var monitoring = false
@@ -105,6 +123,9 @@ final class MonitorModel: ObservableObject {
             // that is merely waiting for the body from one that is stuck (see onModeProbe).
             if recording != oldValue {
                 pendingSince = (recording == .startAccepted || recording == .stopAccepted) ? Date() : nil
+                if oldValue != .startAccepted || recording != .recording {
+                    DispatchQueue.main.async { [weak self] in self?.syncGyroRecording() }
+                }
             }
         }
     }
@@ -131,8 +152,9 @@ final class MonitorModel: ObservableObject {
     /// is "同拍照" (follow the stills setting) so the top bar can show the real name.
     @Published var photoPictureLabel: String?
 
-    /// Extra continuous-drive settings read from the body while the drive dial is open
-    /// (速度设置 / 连拍张数), shown as a second dial column in the p2 popup when available.
+    /// Extra continuous-drive speed setting read from the body while the drive dial is open,
+    /// shown as a second dial column in the p2 popup when available. Burst frame count is not
+    /// offered: holding the shutter and releasing it controls a burst.
     struct DriveExtra: Identifiable, Equatable {
         let id: String
         let code: UInt16
@@ -172,6 +194,10 @@ final class MonitorModel: ObservableObject {
     /// keeps occupying its place. All default to on, which is the behaviour before these existed.
     enum OverlayItem: String, CaseIterable, Identifiable {
         case topBar, bottomTiles, statusBadges, afBrackets, splitHandle
+        // Independent HUD module switches available in the 辅助监看 panel. They sit in addition
+        // to the coarse bottomTiles switch (Settings → 画面元素) so every HUD module can be turned
+        // on/off without affecting the others.
+        case waveform, histogram, storage, format, mic
         var id: String { rawValue }
         var title: String {
             switch self {
@@ -180,6 +206,11 @@ final class MonitorModel: ObservableObject {
             case .statusBadges: return "状态徽标"
             case .afBrackets: return "AF 对焦框"
             case .splitHandle: return "分屏分割线"
+            case .waveform: return "波形图"
+            case .histogram: return "直方图"
+            case .storage: return "存储卡 / 剩余张数"
+            case .format: return "照片 / 视频格式"
+            case .mic: return "麦克风信息"
             }
         }
         var subtitle: String {
@@ -189,6 +220,11 @@ final class MonitorModel: ObservableObject {
             case .statusBadges: return "录像计时 · 画面卡顿提示"
             case .afBrackets: return "相机回报的对焦区域"
             case .splitHandle: return "LUT 原画对比的分界线"
+            case .waveform: return "亮度波形图块"
+            case .histogram: return "RGB 直方图块"
+            case .storage: return "剩余张数 / 剩余录制时间"
+            case .format: return "照片或视频当前格式"
+            case .mic: return "相机 LiveView 双声道电平"
             }
         }
         private var defaultsKey: String { "overlay." + rawValue }
@@ -206,6 +242,10 @@ final class MonitorModel: ObservableObject {
     /// which is restored from UserDefaults on launch.
     func overlayShown(_ item: OverlayItem) -> Bool { !hiddenOverlays.contains(item) }
 
+    /// Whether an individual HUD module is visible in the 辅助监看 sense. This is independent
+    /// from the coarse Settings → 画面元素 grouping (overlayShown(.bottomTiles/.topBar/...)).
+    func hudShown(_ item: OverlayItem) -> Bool { overlayShown(item) }
+
     /// Flips one item's switch and persists it (one key per item, all defaulting to on).
     func toggleOverlay(_ item: OverlayItem) {
         let nowHidden = !hiddenOverlays.contains(item)
@@ -219,16 +259,37 @@ final class MonitorModel: ObservableObject {
     @Published var cardTotalBytes: Int64?
     /// `FreeSpaceInImages` from GetStorageInfo: real remaining still frames reported by the body.
     @Published var cardFreeImages: Int?
-    /// True while a held shutter burst loop is running (photo mode, continuous drive).
-    @Published var burstHolding = false
+    /// Completion of the current photo-shutter job. Only `.active` blocks another exposure.
+    @Published var photoExportStage: PhotoExportStage = .idle
     @Published var flashOn = false
     /// nil = not queried yet, true = flash mode writable, false = body has no flash setting.
     @Published var flashSupported: Bool?
     @Published var flashBusy = false
+    @Published var flashChoices: [NikonCamera.FlashChoice] = []
+    @Published var flashRaw: Int64?
+    @Published var flashStatus = "尚未读取"
+    /// Microphone adjustment popup, opened by tapping the 麦克风信息 HUD tile. Controls are
+    /// populated only from the camera's writable descriptors (movie microphone properties).
+    @Published var micControls: [MicrophoneControlDisplay] = []
+    @Published var micControlBusy = false
+    @Published var micControlNotice = ""
+    struct MicrophoneChoice: Identifiable, Equatable { let raw: Int64; let label: String; var id: Int64 { raw } }
+    struct MicrophoneControlDisplay: Identifiable, Equatable {
+        let control: MicrophoneControl
+        let label: String
+        let current: Int64
+        let choices: [MicrophoneChoice]
+        var id: String { control.id }
+    }
 
-    /// Shutter key behaviour: take a photo / toggle movie, or grab the current frame as a still.
-    enum ShutterMode { case capture, still }
-    @Published var shutterMode: ShutterMode = .capture
+    /// Right-rail focus popup (对焦模式) controls: mode and AF area, descriptor-driven.
+    @Published var focusModeOptions: [String] = []
+    @Published var focusModeCurrent: String?
+    @Published var focusAreaOptions: [String] = []
+    @Published var focusAreaCurrent: String?
+    @Published var focusControlBusy = false
+    @Published var focusControlStatus = "尚未读取"
+    @Published var focusControlEditable = false
 
     // Monitor effects (mirrors MainActivity fields)
     @Published var histogram = true {
@@ -243,7 +304,7 @@ final class MonitorModel: ObservableObject {
     @Published var falseColor = false
     @Published var grid = 0          // 0, 3, 4
     @Published var mirror = false
-    @Published var zoom2x = false
+    // The former 2× magnification switch is removed (its only effect was a magnification label).
     // Landscape spec: assist / composition / aspect guidance (see PDF "Nikon monitor UI设计规范")
     @Published var peakingColor: PeakingColor = .red
     @Published var peakingStrength = 60      // 0…100
@@ -271,12 +332,19 @@ final class MonitorModel: ObservableObject {
         var image: CGImage?
         var loading: Bool
         var message: String?
+        /// JPEG bytes ready for the system share sheet / Photos save. For a RAW this is the
+        /// decoded embedded JPEG preview, not the raw sensor data.
+        var shareData: Data?
+        var shareFilename: String?
     }
     @Published var mediaItems: [Ptp.ObjectInfo] = []
     @Published var mediaThumbnails: [UInt32: CGImage] = [:]
     @Published var mediaLoading = false
     @Published var mediaNotice = ""
     @Published var mediaPreview: MediaPreview?
+    /// A temporary image file chosen for the system share sheet (AirDrop / Files / Mail …).
+    @Published var mediaShareURL: URL?
+    @Published var mediaSaveRunning = false
     /// Storage slots the body reports as inserted (one per card; two on a dual-slot body).
     @Published var mediaStorages: [NikonCamera.StorageSlot] = []
     /// The card the media page is listing; nil means "all cards" (before any enumeration, or
@@ -286,6 +354,10 @@ final class MonitorModel: ObservableObject {
     // Scopes / focus overlay
     @Published var scopes: ScopeAnalyzer.Snapshot?
     @Published var focusGeometry: LiveFrame.Focus?
+    /// Camera live-view header state, published with each decoded frame. The virtual horizon
+    /// and stereo sound meter come from the camera itself (not the phone), in the same header
+    /// the app already reads for the AF box; no extra PTP traffic is sent for them.
+    @Published var cameraMetadata: NikonLiveMetadata?
 
     /// Latest decoded frame for SwiftUI overlays (grid, AF brackets, scopes) and for 存帧.
     @Published var currentImage: CGImage?
@@ -311,7 +383,7 @@ final class MonitorModel: ObservableObject {
         let message: String
     }
 
-    enum Phase { case idle, connected, streaming, protection }
+    enum Phase { case idle, connected, streaming }
 
     // MARK: - Private state
     private var worker = DispatchQueue(label: "dev.local.z30monitor.worker", qos: .userInitiated)
@@ -323,7 +395,6 @@ final class MonitorModel: ObservableObject {
     private var session: PtpSession?
     private var camera: NikonCamera?
     private var monitorProbe: MonitorProbe?
-    private var protectedTransfer: ProtectedTransfer?
     private var transport: ICPtpTransport?
     private var deviceConnection: ICDeviceConnection?
     private var phase: Phase = .idle
@@ -335,11 +406,13 @@ final class MonitorModel: ObservableObject {
     /// next frame as soon as the previous transfer finished). 10 used to be the default, which
     /// measured 9.4–9.8 fps on a Z body and looked choppy.
     static let defaultFps = 60
+    /// User-visible camera label for gyroscope records; set on connection.
+    static var sharedCameraLabel: String = "Nikon"
+    private var gyroLastRecording: Bool = false
     private var targetFps = MonitorModel.defaultFps
     private var nextFrame: Int64 = 0
     private var lastEvents: Int64 = 0
     private var lastScopeAt: Int64 = 0
-    private var nextProtectionStep: Int64 = 0
     private var frameFailures = 0
     private var foreground = true
     private var framesInSample = 0
@@ -444,7 +517,7 @@ final class MonitorModel: ObservableObject {
 
     // MARK: - Connection
 
-    var canStartPreview: Bool { connected && !busy && !rapidActive && !monitoring }
+    var canStartPreview: Bool { connected && !busy && !monitoring }
     /// True when either a live frame or the standby photo is on screen.
     var hasDisplay: Bool { hasFrame || standby }
 
@@ -620,6 +693,13 @@ final class MonitorModel: ObservableObject {
                             self.transport = t; self.session = s; self.camera = cam; self.monitorProbe = probe
                             self.connected = true; self.connecting = false
                             self.cameraModel = cam.info.model
+                            MonitorModel.sharedCameraLabel = cam.info.model
+                            self.cameraManufacturer = cam.info.manufacturer
+                            self.cameraFirmwareVersion = cam.info.version
+                            self.cameraPtpOperations = cam.info.operations
+                            self.cameraPtpProperties = cam.properties
+                            self.cameraTransportName = "USB"
+                            self.cameraConnectedAt = Date()
                             self.setStatus("\(cam.info.model) 已连接", "拍照／视频请在机身切换")
                             self.notice = "相机已连接"
                             self.phase = .connected
@@ -631,6 +711,7 @@ final class MonitorModel: ObservableObject {
                             self.autoConnectFailures = 0
                             self.scheduleTick(100)
                             self.refreshFlash()
+                            self.refreshFocusControls()
                             // Auto-start live view: no "开启监看" confirmation. Quiet so a failure
                             // only leaves the banner with a retry button instead of a modal alert.
                             self.startMonitoring(remoteControl: false, quiet: true)
@@ -671,18 +752,31 @@ final class MonitorModel: ObservableObject {
     }
 
     private func resetScreen(_ title: String, _ detail: String) {
-        connected = false; connecting = false; cameraDenied = false; busy = false; rapidActive = false
+        connected = false; connecting = false; cameraDenied = false; busy = false
+        cameraManufacturer = ""; cameraFirmwareVersion = ""
+        cameraPtpOperations = []; cameraPtpProperties = []
+        cameraTransportName = ""; cameraConnectedAt = nil
+        busyToken &+= 1
         streaming = false; monitoring = false; phase = .idle
         frameStalledSeconds = nil
         recording = .unknown; recordingSince = nil; pendingSince = nil
         focalLengthMM = nil; cardFreeBytes = nil; cardTotalBytes = nil; cardFreeImages = nil
-        burstHolding = false
+        photoExportStage = .idle
+        photoSavedDismissToken &+= 1
         isoAutoAvailable = false; isoAutoOn = false; isoAutoProperty = nil
         driveRawProbes = []; driveExtras = []; currentReleaseRaw = nil
-        burstLock.lock(); burstHoldRequested = false; burstLoopActive = false; burstStopRequested = false; burstLock.unlock()
         flashOn = false; flashSupported = nil; flashBusy = false
+        flashChoices = []; flashRaw = nil; flashStatus = "尚未读取"
+        focusModeOptions = []; focusModeCurrent = nil; focusAreaOptions = []; focusAreaCurrent = nil
+        focusControlBusy = false; focusControlStatus = "尚未读取"; focusControlEditable = false
+        micControls = []; micControlBusy = false; micControlNotice = ""
         videoMode = false; appModeKnown = false; liveFps = 0; wbKelvin = nil; movieSpecLabel = nil
-        mediaItems = []; mediaThumbnails = [:]; mediaLoading = false; mediaNotice = ""; mediaPreview = nil
+        mediaItems = []; mediaThumbnails = [:]; mediaLoading = false; mediaNotice = ""
+        if let url = mediaShareURL { try? FileManager.default.removeItem(at: url) }
+        mediaShareURL = nil
+        mediaPreviewRequest &+= 1
+        mediaPreviewCache.removeAll()
+        mediaPreview = nil
         mediaStorages = []; mediaStorageId = nil; mediaGeneration &+= 1
         enterStandby()
         notice = "\(title)\n\(detail)"
@@ -693,7 +787,7 @@ final class MonitorModel: ObservableObject {
         log.add("连接中止 \(describe(error))")
         let s = session
         worker.async { s?.abort() }
-        session = nil; camera = nil; monitorProbe = nil; protectedTransfer = nil
+        session = nil; camera = nil; monitorProbe = nil
         transport = nil; deviceConnection?.closeSession(); deviceConnection = nil
         streaming = false
         // A frame may still be sitting in the decode queue; make sure it cannot hold the pipeline
@@ -719,24 +813,38 @@ final class MonitorModel: ObservableObject {
         log.add("\(title) / \(detail)")
     }
 
+    // MARK: - Busy ownership
+
+    /// Takes exclusive ownership of the command gate on the main thread. Returns the new token;
+    /// the completion must call `releaseBusy(token:)`, so a stale completion cannot release a
+    /// newer operation's gate.
+    private func claimBusy() -> UInt64 {
+        busyToken &+= 1
+        busy = true
+        return busyToken
+    }
+
+    /// Releases the gate only if `token` still owns it. On the main thread.
+    private func releaseBusy(token: UInt64) {
+        guard token == busyToken else { return }
+        busy = false
+    }
+
     // MARK: - Actions (generic "run on worker, report" wrapper = MainActivity.action)
 
     private func action(_ label: String, _ op: @escaping (NikonCamera) throws -> Void, onSuccess: (() -> Void)? = nil,
                         quiet: Bool = false) {
-        guard connected, !busy, !rapidActive else { return }
+        guard connected, !busy else { return }
         let g = generation
-        busy = true
+        let token = claimBusy()
         worker.async { [weak self] in
             guard let self, g == self.generation, let cam = self.camera else { return }
-            Task { @MainActor in
-                // hop off main for the blocking call: run it synchronously on this worker queue
-            }
             do {
                 try op(cam)
                 let rec = cam.recording
                 DispatchQueue.main.async {
                     guard g == self.generation else { return }
-                    self.busy = false
+                    self.releaseBusy(token: token)
                     self.setStatus(label, "拍照／视频请在机身切换")
                     self.recording = rec
                     onSuccess?()
@@ -746,7 +854,7 @@ final class MonitorModel: ObservableObject {
                 DispatchQueue.main.async {
                     guard g == self.generation else { return }
                     if closed { self.fatal(error, g: g); return }
-                    self.busy = false
+                    self.releaseBusy(token: token)
                     let msg = self.describe(error)
                     if quiet {
                         // Automatic attempt failed: no modal confirmation — the banner keeps the
@@ -758,7 +866,7 @@ final class MonitorModel: ObservableObject {
                         self.alert = CameraAlert(title: "相机提示", message: msg)
                     }
                 }
-                self.log.add("操作错误 \(error)")
+                self.log.add("操作错误 \(label): \(self.describe(error))")
             }
         }
     }
@@ -789,7 +897,6 @@ final class MonitorModel: ObservableObject {
         })
     }
 
-    func capture() { action("相机已接受拍照指令，请在机身确认文件") { try $0.capture() } }
     func autofocus() { action("相机已接受对焦指令") { try $0.autofocus() } }
     func stopMovie() { action("相机已接受停止指令，请确认写卡状态") { try $0.stopMovie() } }
 
@@ -804,7 +911,20 @@ final class MonitorModel: ObservableObject {
     }
 
     func touchFocus(geometry: LiveFrame.Focus, x: Float, y: Float) {
-        action("相机已接受触控对焦") { try $0.focusAt(x: geometry.cameraX(x), y: geometry.cameraY(y)) }
+        guard connected, !busy else {
+            log.add("触控对焦: 未发出 · 相机忙或连接不可用")
+            return
+        }
+        let area = readings[.afArea] ?? CameraReadout.unavailable
+        guard FocusTouchPolicy.isMovablePoint(area: area) else {
+            let message = "当前对焦区域「\(area)」不支持点按移动对焦点，请在机身或对焦区域菜单选择可移动的区域"
+            log.add("触控对焦: 未发出 · \(message)")
+            toast = message
+            return
+        }
+        let px = geometry.cameraX(x), py = geometry.cameraY(y)
+        log.add("触控对焦: 发送 (\(px), \(py)) · 当前区域 \(area)")
+        action("对焦点已移动并完成对焦") { try $0.focusAt(x: px, y: py) }
     }
 
     // MARK: - Exposure dials (loadProperty / writeProperty in MainActivity)
@@ -867,7 +987,7 @@ final class MonitorModel: ObservableObject {
     }
 
     func loadProperty(_ field: CameraReadout) {
-        guard !busy, !rapidActive, connected || standby else { return }
+        guard !busy, connected || standby else { return }
         exposureRevision += 1
         let edit = exposureRevision
         editingField = field
@@ -886,6 +1006,26 @@ final class MonitorModel: ObservableObject {
             guard let self, g == self.generation, edit == self.exposureRevision, let cam = self.camera else { return }
             do {
                 let prop = try cam.describe(field.code(movie: movie))
+                // First show the primary dial as soon as its own descriptor is in. The extra
+                // descriptor probes below (drive speed/count, ISO Auto, WB extras, picture
+                // names) used to run before this main-queue hop: opening 连拍 or 防抖 showed
+                // only "正在读取…" for several PTP round trips, and a bad descriptor could
+                // stretch that into seconds. Now the panel appears after one round trip and
+                // fills in its extra column when the probes finish.
+                DispatchQueue.main.async {
+                    guard g == self.generation, edit == self.exposureRevision else { return }
+                    if field == .iso {
+                        self.isoAutoAvailable = false; self.isoAutoOn = false; self.isoAutoProperty = nil
+                    }
+                    if field == .release { self.driveRawProbes = [] }
+                    // Picture Control writability depends on the current tone mode. Skip its
+                    // first publish until that check has completed so a locked dial is never
+                    // offered and then withdrawn.
+                    if field != .picture {
+                        self.showProperty(field, movie: movie, edit: edit, property: prop, prefix: "机身 ")
+                    }
+                }
+                if edit != self.exposureRevision { return }
                 let wbExtras: NikonCamera.WhiteBalanceExtras? = field == .whiteBalance ? cam.whiteBalanceExtras(movie: movie) : nil
                 // Custom Picture Control stored names (OpenCine `readPictureControlNames`). Nil
                 // when the body lacks both `GetPicCtrlDataList` and `GetPicCtrlData`.
@@ -905,11 +1045,17 @@ final class MonitorModel: ObservableObject {
                         self.log.add("ISO自动: 机身不支持 \(Ptp.hex(autoCode))")
                     }
                 }
-                // Continuous-drive extras: standard BurstNumber (0x5018), BurstInterval (0x5019)
-                // and Nikon continuous-speed custom properties (0xD068 low, 0xD186 high).
+                // Continuous-drive extra: only the speed setting (BurstInterval 0x5019 and
+                // Nikon continuous-speed custom properties 0xD068 / 0xD186). The former
+                // 连拍张数 setting is intentionally not read or offered: a held shutter is
+                // stopped by finger-up, not by a frame count.
                 var driveProbes: [(UInt16, Ptp.Property)] = []
                 if field == .release {
-                    for code in [UInt16(0x5018), 0x5019, 0xD068, 0xD186, 0xD069, 0xD1B4] {
+                    for code in [UInt16(0x5019), 0xD068, 0xD186, 0xD1B4] {
+                        // The operator may have closed or switched the panel while these serial
+                        // probes were running: stop instead of occupying the worker queue for a
+                        // description nobody will see.
+                        if edit != self.exposureRevision { return }
                         if let p = try? cam.describe(code) {
                             driveProbes.append((code, p))
                             self.log.add("连拍附加: \(Ptp.hex(code)) 可写=\(p.writable) 当前=\(p.value) 范围=\(p.range) \(p.min)...\(p.max)/\(p.step) 选项=\(p.choices.count)")
@@ -919,11 +1065,13 @@ final class MonitorModel: ObservableObject {
                     }
                 }
                 DispatchQueue.main.async {
-                    guard edit == self.exposureRevision else { return }
+                    guard g == self.generation, edit == self.exposureRevision else { return }
+                    var refresh = false
                     if let pictureNames {
                         if movie { self.moviePictureNames = pictureNames }
                         else { self.stillPictureNames = pictureNames }
                         self.log.add("优化校准名称: 照片 \(self.stillPictureNames.names.count) · 视频 \(self.moviePictureNames.names.count)")
+                        refresh = true
                     }
                     if field == .iso {
                         self.isoAutoProperty = isoAutoProbe
@@ -932,13 +1080,21 @@ final class MonitorModel: ObservableObject {
                         if isoAutoProbe != nil {
                             self.updateReading(.autoIso, self.isoAutoOn ? "开" : "关")
                         }
+                        refresh = true
                     }
                     if field == .release {
                         self.driveRawProbes = driveProbes
+                        // Rebuild the base dial with the freshly probed speed/count column.
+                        refresh = true
                     }
-                    self.showProperty(field, movie: movie, edit: edit, property: prop, prefix: "机身 ",
-                                      lockReason: pictureLock,
-                                      isoAutoOverride: field == .iso ? self.isoAutoOn : nil)
+                    if refresh {
+                        // Only the late extra properties re-render here. The primary descriptor
+                        // was published above; re-applying pictureLock after this refresh would
+                        // hide a dial the user may already be adjusting.
+                        self.showProperty(field, movie: movie, edit: edit, property: prop, prefix: "机身 ",
+                                          lockReason: field == .picture ? pictureLock : nil,
+                                          isoAutoOverride: field == .iso ? self.isoAutoOn : nil)
+                    }
                     if let wbExtras { self.applyWhiteBalanceExtras(wbExtras, movie: movie) }
                 }
             } catch {
@@ -969,7 +1125,12 @@ final class MonitorModel: ObservableObject {
         readOnly = property.writable ? readOnly.subtracting([field]) : readOnly.union([field])
         editingProperty = property
         editingValues = values
-        if field == .release { currentReleaseRaw = property.value }
+        if field == .release {
+            currentReleaseRaw = property.value
+            // Clear before every mode/re-read decision. If this descriptor is read-only or the
+            // new drive mode has no writable speed, no stale speed column remains on screen.
+            driveExtras = []
+        }
         if field == .picture {
             let valueHex = String(UInt16(truncatingIfNeeded: property.value), radix: 16, uppercase: true)
             log.add("优化校准描述符: \(Ptp.hex(property.code)) type=0x\(String(property.type, radix: 16, uppercase: true)) 可写=\(property.writable) 当前=0x\(valueHex) 选项=\(values.count)")
@@ -1007,7 +1168,7 @@ final class MonitorModel: ObservableObject {
     }
 
     func writeSelected(_ index: Int) {
-        guard connected, !busy, !rapidActive, let field = editingField, let property = editingProperty,
+        guard connected, !busy, let field = editingField, let property = editingProperty,
               index >= 0 else { return }
         let movie = videoMode
         let edit = exposureRevision
@@ -1022,20 +1183,23 @@ final class MonitorModel: ObservableObject {
         let valueText = exposureOptions.indices.contains(index) ? exposureOptions[index] : "机身选项 \(value)"
         log.add("写入 \(field.label): \(Ptp.hex(property.code)) = 0x\(valueHex)（\(valueText)）")
         let g = generation
-        busy = true
-        exposureStatus = "等待机身回读"
+        let token = claimBusy()
+        exposureStatus = "正在写入"
         worker.async { [weak self] in
             guard let self, g == self.generation, let cam = self.camera else { return }
-            if edit != self.exposureRevision { return }
+            guard edit == self.exposureRevision else {
+                DispatchQueue.main.async { self.releaseBusy(token: token) }
+                return
+            }
             do {
                 try cam.setProperty(property, value)
-                self.readAppliedProperty(g, field, movie, edit, value, 0)
+                self.readAppliedProperty(g, field, movie, edit, value, 0, token: token)
             } catch {
                 let closed = self.session?.isClosed ?? true
                 DispatchQueue.main.async {
                     guard g == self.generation else { return }
                     if closed { self.fatal(error, g: g); return }
-                    self.finishPropertyWrite(field, movie: movie, edit: edit, actual: nil, error: error, result: "写入失败")
+                    self.finishPropertyWrite(field, movie: movie, edit: edit, actual: nil, error: error, result: "写入失败", token: token)
                 }
             }
         }
@@ -1053,11 +1217,14 @@ final class MonitorModel: ObservableObject {
         let autoCode: UInt16 = movie ? 0xD0AD : 0xD054
         log.add("写入 ISO: \(wantAuto ? "自动" : String(rawValue))")
         let g = generation
-        busy = true
-        exposureStatus = "等待机身回读"
+        let token = claimBusy()
+        exposureStatus = "正在写入"
         worker.async { [weak self] in
             guard let self, g == self.generation, let cam = self.camera else { return }
-            guard edit == self.exposureRevision else { return }
+            guard edit == self.exposureRevision else {
+                DispatchQueue.main.async { self.releaseBusy(token: token) }
+                return
+            }
             do {
                 if let autoProp {
                     if wantAuto {
@@ -1072,7 +1239,7 @@ final class MonitorModel: ObservableObject {
                 let actualAuto = try? cam.describe(autoCode)
                 DispatchQueue.main.async {
                     guard g == self.generation else { return }
-                    self.busy = false
+                    self.releaseBusy(token: token)
                     guard self.videoMode == movie else { return }
                     let autoOn = actualAuto.map { $0.value != 0 } ?? wantAuto
                     self.isoAutoOn = autoOn
@@ -1081,16 +1248,16 @@ final class MonitorModel: ObservableObject {
                     self.updateReading(.autoIso, autoOn ? "开" : "关")
                     if let actualIso {
                         self.showProperty(field, movie: movie, edit: edit, property: actualIso,
-                                          prefix: wantAuto ? "已写入 " : "已读回 ",
+                                          prefix: "",
                                           isoAutoOverride: autoOn)
                         if wantAuto {
-                            self.exposureStatus = "已写入 自动"
+                            self.exposureStatus = "自动"
                             self.exposureHelp = "已同步机身自动 ISO"
                         }
                     } else if edit == self.exposureRevision {
                         self.exposureOptions = wantAuto ? ["自动"] : self.exposureOptions
                         self.exposureSelected = wantAuto ? 0 : index
-                        self.exposureStatus = wantAuto ? "已写入 自动" : "已写入 \(label)"
+                        self.exposureStatus = wantAuto ? "自动" : label
                     }
                 }
             } catch {
@@ -1098,7 +1265,7 @@ final class MonitorModel: ObservableObject {
                 DispatchQueue.main.async {
                     guard g == self.generation else { return }
                     if closed { self.fatal(error, g: g); return }
-                    self.finishPropertyWrite(field, movie: movie, edit: edit, actual: nil, error: error, result: "写入失败")
+                    self.finishPropertyWrite(field, movie: movie, edit: edit, actual: nil, error: error, result: "写入失败", token: token)
                 }
             }
         }
@@ -1107,34 +1274,38 @@ final class MonitorModel: ObservableObject {
     // MARK: - Continuous-drive extra settings (速度设置 / 连拍张数)
 
     private func refreshDriveExtras(releaseRaw: Int64?) {
-        guard let raw = releaseRaw, CameraReadout.isContinuousRelease(raw) else {
+        guard let raw = releaseRaw,
+              DriveSpeedAvailability.allowed(releaseRaw: raw, editable: editingField == .release && exposureEditable),
+              let speed = driveSpeedSelection(releaseRaw: raw) else {
             if !driveExtras.isEmpty { driveExtras = [] }
             return
         }
-        let rawU16 = UInt16(truncatingIfNeeded: raw)
+        driveExtras = [speed]
+    }
+
+    /// Returns only a burst-speed setting the camera currently advertises as writable for the
+    /// selected continuous release mode. If the body exposes no writable speed for that mode
+    /// (e.g. C15/C30/C60/C120 or single/self-timer), nil is returned and the whole second column
+    /// and its "释放模式" label are hidden rather than showing a misleading/disabled control.
+    private func driveSpeedSelection(releaseRaw: Int64) -> DriveExtra? {
+        let rawU16 = UInt16(truncatingIfNeeded: releaseRaw)
         let speedOrder: [UInt16]
         switch rawU16 {
         case 0x8010: speedOrder = [0xD068, 0x5019, 0xD186]
         case 0x0002, 0x8019: speedOrder = [0xD186, 0x5019, 0xD068]
         default: speedOrder = [0x5019]
         }
-        var extras: [DriveExtra] = []
         for code in speedOrder {
             guard let p = driveRawProbes.first(where: { $0.code == code })?.property, p.writable,
-                  let options = Self.driveExtraOptions(code: code, property: p) else { continue }
-            extras.append(DriveExtra(id: Ptp.hex(code), code: code, title: "速度设置",
-                                     labels: options.labels, values: options.values,
-                                     selected: options.values.firstIndex(of: p.value) ?? -1))
-            break
+                  let options = Self.driveExtraOptions(code: code, property: p),
+                  options.values.count > 1 else { continue }
+            return DriveExtra(id: Ptp.hex(code), code: code, title: "速度设置",
+                              labels: options.labels, values: options.values,
+                              selected: options.values.firstIndex(of: p.value) ?? -1)
         }
-        let countCode: UInt16 = driveRawProbes.contains(where: { $0.code == 0x5018 && $0.property.writable }) ? 0x5018 : 0xD069
-        if let p = driveRawProbes.first(where: { $0.code == countCode })?.property, p.writable,
-           let options = Self.driveExtraOptions(code: countCode, property: p) {
-            extras.append(DriveExtra(id: Ptp.hex(countCode), code: countCode, title: "连拍张数",
-                                     labels: options.labels, values: options.values,
-                                     selected: options.values.firstIndex(of: p.value) ?? -1))
-        }
-        if driveExtras != extras { driveExtras = extras }
+        // No camera-advertised, writable burst speed -> caller hides the whole speed column.
+        // 连拍张数 (0x5018 / D069) remains intentionally unexposed; the photographer chooses the file count on the body.
+        return nil
     }
 
     private static func driveExtraOptions(code: UInt16, property p: Ptp.Property) -> (values: [Int64], labels: [String])? {
@@ -1179,7 +1350,7 @@ final class MonitorModel: ObservableObject {
     }
 
     func writeDriveExtra(_ code: UInt16, index: Int) {
-        guard connected, !busy, !rapidActive, editingField == .release, camera != nil else { return }
+        guard connected, !busy, editingField == .release, camera != nil else { return }
         guard let extra = driveExtras.first(where: { $0.code == code }), index >= 0, index < extra.values.count,
               let probeProperty: Ptp.Property = driveRawProbes.first(where: { $0.code == code })?.property
         else { return }
@@ -1189,8 +1360,8 @@ final class MonitorModel: ObservableObject {
         let movie = videoMode
         let g = generation
         log.add("写入 \(extra.title): \(Ptp.hex(code)) = \(value)（\(label)）")
-        busy = true
-        exposureStatus = "等待机身回读"
+        let token = claimBusy()
+        exposureStatus = "正在写入"
         worker.async { [weak self] in
             guard let self, g == self.generation, let cam = self.camera else { return }
             do {
@@ -1199,25 +1370,25 @@ final class MonitorModel: ObservableObject {
                 let actual = try? cam.describe(code)
                 DispatchQueue.main.async {
                     guard g == self.generation else { return }
-                    self.busy = false
+                    self.releaseBusy(token: token)
                     guard self.videoMode == movie else { return }
                     if let actual {
                         if let i = self.driveRawProbes.firstIndex(where: { $0.code == code }) {
                             self.driveRawProbes[i] = (code, actual)
                         }
                         self.refreshDriveExtras(releaseRaw: self.currentReleaseRaw)
-                        self.exposureStatus = "已写入 \(extra.title) \(label)"
+                        self.exposureStatus = label
                         self.exposureHelp = "滑动选择，松手应用"
                         self.log.add("连拍设置已写: \(Ptp.hex(code)) = \(actual.value)")
                     } else {
-                        self.exposureStatus = "已写入 \(extra.title) \(label)"
+                        self.exposureStatus = label
                     }
                 }
             } catch {
                 let closed = self.session?.isClosed ?? true
                 DispatchQueue.main.async {
                     guard g == self.generation else { return }
-                    self.busy = false
+                    self.releaseBusy(token: token)
                     if closed { self.fatal(error, g: g); return }
                     let msg = self.describe(error)
                     self.exposureStatus = "\(extra.title)写入失败"
@@ -1229,18 +1400,19 @@ final class MonitorModel: ObservableObject {
         }
     }
 
-    private func readAppliedProperty(_ g: Int, _ field: CameraReadout, _ movie: Bool, _ edit: Int, _ requested: Int64, _ attempt: Int) {
+    private func readAppliedProperty(_ g: Int, _ field: CameraReadout, _ movie: Bool, _ edit: Int,
+                                     _ requested: Int64, _ attempt: Int, token: UInt64) {
         guard g == generation, let cam = camera else { return }
         do {
             let actual = try cam.describe(field.code(movie: movie))
             if actual.value != requested && attempt < 4 {
                 worker.asyncAfter(deadline: .now() + 0.18) { [weak self] in
-                    self?.readAppliedProperty(g, field, movie, edit, requested, attempt + 1)
+                    self?.readAppliedProperty(g, field, movie, edit, requested, attempt + 1, token: token)
                 }
             } else {
                 DispatchQueue.main.async {
                     self.finishPropertyWrite(field, movie: movie, edit: edit, actual: actual, error: nil,
-                                             result: actual.value == requested ? "已读回 " : "机身实际 ")
+                                             result: "", token: token)
                 }
             }
         } catch {
@@ -1248,18 +1420,19 @@ final class MonitorModel: ObservableObject {
             if closed { DispatchQueue.main.async { self.fatal(error, g: g) }; return }
             if case PtpSession.Failure.camera = error, attempt < 4 {
                 worker.asyncAfter(deadline: .now() + 0.18) { [weak self] in
-                    self?.readAppliedProperty(g, field, movie, edit, requested, attempt + 1)
+                    self?.readAppliedProperty(g, field, movie, edit, requested, attempt + 1, token: token)
                 }
             } else {
                 DispatchQueue.main.async {
-                    self.finishPropertyWrite(field, movie: movie, edit: edit, actual: nil, error: error, result: "已写入 · 未读回")
+                    self.finishPropertyWrite(field, movie: movie, edit: edit, actual: nil, error: error, result: "", token: token)
                 }
             }
         }
     }
 
-    private func finishPropertyWrite(_ field: CameraReadout, movie: Bool, edit: Int, actual: Ptp.Property?, error: Error?, result: String) {
-        busy = false
+    private func finishPropertyWrite(_ field: CameraReadout, movie: Bool, edit: Int,
+                                     actual: Ptp.Property?, error: Error?, result: String, token: UInt64) {
+        releaseBusy(token: token)
         if edit == exposureRevision, videoMode == movie {
             if let actual { showProperty(field, movie: movie, edit: edit, property: actual, prefix: result) }
             else if let error { showPropertyError(result, error) }
@@ -1310,12 +1483,12 @@ final class MonitorModel: ObservableObject {
     /// Writes the colour temperature (Kelvin) on the worker. The body is switched to the
     /// "Choose colour temperature" WB mode first when needed, then the K property is written.
     func setWhiteBalanceKelvin(_ kelvin: Int) {
-        guard connected, !busy, !rapidActive, editingField == .whiteBalance, camera != nil else { return }
+        guard connected, !busy, editingField == .whiteBalance, camera != nil else { return }
         let movie = videoMode
         let g = generation
-        busy = true
+        let token = claimBusy()
         exposureStatus = "正在写入色温 \(kelvin)K"
-        exposureHelp = "已发送，等待机身读回"
+        exposureHelp = ""
         worker.async { [weak self] in
             guard let self, g == self.generation, let cam = self.camera else { return }
             do {
@@ -1324,11 +1497,11 @@ final class MonitorModel: ObservableObject {
                 let actual = extras.kelvin ?? kelvin
                 DispatchQueue.main.async {
                     guard g == self.generation else { return }
-                    self.busy = false
+                    self.releaseBusy(token: token)
                     if self.videoMode == movie {
                         self.applyWhiteBalanceExtras(extras, movie: movie)
-                        self.exposureStatus = "色温已写入 \(actual)K"
-                        self.exposureHelp = "继续滑动可再调 · 机身读回 \(actual)K"
+                        self.exposureStatus = "\(actual)K"
+                        self.exposureHelp = ""
                         self.log.add("白平衡色温: \(actual)K")
                     }
                 }
@@ -1336,7 +1509,7 @@ final class MonitorModel: ObservableObject {
                 let closed = self.session?.isClosed ?? true
                 DispatchQueue.main.async {
                     guard g == self.generation else { return }
-                    self.busy = false
+                    self.releaseBusy(token: token)
                     if closed { self.fatal(error, g: g); return }
                     let msg = self.describe(error)
                     self.exposureStatus = "色温写入失败"
@@ -1350,12 +1523,12 @@ final class MonitorModel: ObservableObject {
 
     /// Writes the white balance fine-tune offset: ab −6 (B) … +6 (A), gm −6 (M) … +6 (G).
     func setWhiteBalanceTune(ab: Int, gm: Int) {
-        guard connected, !busy, !rapidActive, editingField == .whiteBalance, camera != nil else { return }
+        guard connected, !busy, editingField == .whiteBalance, camera != nil else { return }
         let movie = videoMode
         let g = generation
-        busy = true
+        let token = claimBusy()
         exposureStatus = "正在写入偏移…"
-        exposureHelp = "已发送，等待机身读回"
+        exposureHelp = ""
         worker.async { [weak self] in
             guard let self, g == self.generation, let cam = self.camera else { return }
             do {
@@ -1363,11 +1536,11 @@ final class MonitorModel: ObservableObject {
                 let extras = cam.whiteBalanceExtras(movie: movie)
                 DispatchQueue.main.async {
                     guard g == self.generation else { return }
-                    self.busy = false
+                    self.releaseBusy(token: token)
                     if self.videoMode == movie {
                         self.applyWhiteBalanceExtras(extras, movie: movie)
                         let text = extras.tuneValue.map { NikonCamera.whiteBalanceTuneText($0) } ?? "\(ab), \(gm)"
-                        self.exposureStatus = "偏移已写入 \(text)"
+                        self.exposureStatus = text
                         self.exposureHelp = "A–B 每格 0.5 · G–M 每格 0.25，各 ±6 格，Neutral 为居中"
                         self.log.add("白平衡偏移: \(text)")
                     }
@@ -1376,7 +1549,7 @@ final class MonitorModel: ObservableObject {
                 let closed = self.session?.isClosed ?? true
                 DispatchQueue.main.async {
                     guard g == self.generation else { return }
-                    self.busy = false
+                    self.releaseBusy(token: token)
                     if closed { self.fatal(error, g: g); return }
                     let msg = self.describe(error)
                     self.exposureStatus = "偏移写入失败"
@@ -1394,13 +1567,13 @@ final class MonitorModel: ObservableObject {
     /// offset is written against that mode. Values read back repopulate the panel via
     /// `wbWriteRevision`.
     func applyWhiteBalanceEdits(kelvin: Int?, ab: Int?, gm: Int?) {
-        guard connected, !busy, !rapidActive, editingField == .whiteBalance, camera != nil else { return }
+        guard connected, !busy, editingField == .whiteBalance, camera != nil else { return }
         guard kelvin != nil || (ab != nil && gm != nil) else { return }
         let movie = videoMode
         let g = generation
-        busy = true
+        let token = claimBusy()
         exposureStatus = "正在写入色温 / 偏移…"
-        exposureHelp = "已发送，等待机身读回"
+        exposureHelp = ""
         worker.async { [weak self] in
             guard let self, g == self.generation, let cam = self.camera else { return }
             do {
@@ -1418,7 +1591,7 @@ final class MonitorModel: ObservableObject {
                 let extras = cam.whiteBalanceExtras(movie: movie)
                 DispatchQueue.main.async {
                     guard g == self.generation else { return }
-                    self.busy = false
+                    self.releaseBusy(token: token)
                     guard self.videoMode == movie else { return }
                     self.applyWhiteBalanceExtras(extras, movie: movie)
                     var parts = [String]()
@@ -1428,7 +1601,7 @@ final class MonitorModel: ObservableObject {
                         parts.append("偏移 \(tuneText)")
                     }
                     let text = parts.joined(separator: " · ")
-                    self.exposureStatus = "已写入 " + text
+                    self.exposureStatus = text
                     self.exposureHelp = "调整色温或网格后松手即自动写入"
                     self.wbWriteRevision &+= 1
                     self.log.add("白平衡写入: \(text)")
@@ -1437,7 +1610,7 @@ final class MonitorModel: ObservableObject {
                 let closed = self.session?.isClosed ?? true
                 DispatchQueue.main.async {
                     guard g == self.generation else { return }
-                    self.busy = false
+                    self.releaseBusy(token: token)
                     if closed { self.fatal(error, g: g); return }
                     let msg = self.describe(error)
                     self.exposureStatus = "色温 / 偏移写入失败"
@@ -1498,7 +1671,12 @@ final class MonitorModel: ObservableObject {
 
     func updateReading(_ field: CameraReadout, _ value: String) {
         if field == .program && readings[field] != value { readOnly.removeAll() }
+        let changed = readings[field] != value
         readings[field] = value
+        if changed {
+            if field == .afArea { focusAreaCurrent = value == CameraReadout.unavailable ? nil : value }
+            if field == .focus { focusModeCurrent = value == CameraReadout.unavailable ? nil : value }
+        }
     }
 
     // MARK: - Tick loop (MainActivity.tick)
@@ -1523,16 +1701,15 @@ final class MonitorModel: ObservableObject {
     /// round trip through the main thread per frame: at 30–60 fps a main-queue hop (which can
     /// wait behind SwiftUI's rendering) added more to the frame interval than the USB transfer.
     private func tickLoop() {
-        // Short waits are slept off right here: GCD timers jitter by a few ms, which is a whole
-        // frame at 60 fps. Anything longer goes back through asyncAfter so the queue stays free
-        // for user actions (capture, property writes) between frames.
-        var remaining = tickOnWorker()
-        while remaining >= 0 && remaining <= 8 && isTickScheduled {
-            Thread.sleep(forTimeInterval: Double(max(1, remaining)) / 1000.0)
-            remaining = tickOnWorker()
-        }
+        // Never sleep in a loop on the worker. On a body whose frame transfer takes longer than
+        // the 60 fps ceiling (e.g. 25 ms > 16 ms) the old `remaining <= 8` path slept 1 ms and
+        // immediately pulled the next frame again, monopolising the serial queue: user taps
+        // (shutter, touch focus, opening a drive/VR panel) waited indefinitely and their busy
+        // flag could sit set. Always yielding through asyncAfter lets queued control blocks run
+        // first while frame pacing remains a deadline rather than a blocking sleep.
+        let remaining = tickOnWorker()
         if remaining < 0 { setTickScheduled(false); return }
-        worker.asyncAfter(deadline: .now() + .milliseconds(Int(remaining))) { [weak self] in
+        worker.asyncAfter(deadline: .now() + .milliseconds(max(1, Int(remaining)))) { [weak self] in
             self?.tickLoop()
         }
     }
@@ -1541,7 +1718,6 @@ final class MonitorModel: ObservableObject {
     private func tickOnWorker() -> Int64 {
         if !foreground || camera == nil { return -1 }
         let g = generation
-        if protectedTransfer != nil { return tickProtection(g) }
         do {
             let now = MonitorModel.now()
             let eventInterval: Int64 = streaming ? 600 : 1200
@@ -1658,8 +1834,19 @@ final class MonitorModel: ObservableObject {
             }
             return
         }
-        let focus = LiveFrame.focusGeometry(header: header, jpegLength: jpegBytes.count,
+        let metadata = NikonLiveMetadata.parse(header: header)
+        var focus = LiveFrame.focusGeometry(header: header, jpegLength: jpegBytes.count,
                                             jpegWidth: px.width, jpegHeight: px.height)
+        // C1/C2 custom wide areas can omit/change the legacy AF block while NikonLiveMetadata
+        // still lists real boxes in its sensor coordinates. Derive the same movable Focus from
+        // box 0 only when the primary geometry failed: the overlay and touch-target mapping stay
+        // available in these modes, with no invented box if neither header field is valid.
+        if focus == nil, let info = metadata?.focus, let first = info.boxes.first {
+            focus = LiveFrame.Focus(metadata: info.coordinateWidth, height: info.coordinateHeight,
+                                     boxCenterX: first.centerX, boxCenterY: first.centerY,
+                                     boxWidth: first.width, boxHeight: first.height,
+                                     focused: info.focused)
+        }
         let afterDecode = MonitorModel.now()
         var snapshot: ScopeAnalyzer.Snapshot? = nil
         // Scope pass keeps its own cadence (≈8 Hz) so it never runs twice inside one window.
@@ -1673,34 +1860,7 @@ final class MonitorModel: ObservableObject {
             // previous connection) is dropped. `decodeQueue` is serial, so this only rejects a
             // frame that arrived after a reconnect, never a normal in-order frame.
             guard g == self.generation, self.foreground, self.shouldPublish(seq) else { return }
-            self.applyFrame(image, pixels: px, focus: focus, scopes: snapshot)
-        }
-    }
-
-    private func tickProtection(_ g: Int) -> Int64 {
-        let now = MonitorModel.now()
-        if now < nextProtectionStep { return max(15, nextProtectionStep - now) }
-        nextProtectionStep = now + 60
-        do {
-            if now - lastEvents >= 450 {
-                lastEvents = now
-                try camera?.pollEvents({ event, handle in self.protectedTransfer?.onEvent(event, handle) })
-            }
-            try protectedTransfer?.step(now: now)
-            return max(15, nextProtectionStep - MonitorModel.now())
-        } catch {
-            if session?.isClosed ?? true {
-                DispatchQueue.main.async { self.fatal(error, g: g) }
-                return -1
-            }
-            if case PtpSession.Failure.camera(let code) = error, code == Ptp.BUSY || code == 0xA004 {
-                nextProtectionStep = now + 800
-                return 800
-            }
-            protectedTransfer = nil
-            log.add("保护速传结束 / \(describe(error))")
-            DispatchQueue.main.async { self.finishProtection("保护速传已暂停：\(self.describe(error))") }
-            return 250
+            self.applyFrame(image, pixels: px, focus: focus, metadata: metadata, scopes: snapshot)
         }
     }
 
@@ -1753,7 +1913,7 @@ final class MonitorModel: ObservableObject {
     /// job (OpenCine `LiveViewPollPacing`): the due jobs take turns, so a long one never stacks
     /// on another within the same frame gap.
     private func runControlPoll(_ g: Int, now: Int64) {
-        guard camera != nil, phase != .protection else { return }
+        guard camera != nil else { return }
         guard now >= nextControlPollAt else {
             // Between heavy jobs still let the readout sweep breathe: it is a single GET_PROP.
             pollReadout(g, now: now)
@@ -1878,7 +2038,12 @@ final class MonitorModel: ObservableObject {
                     self.appModeKnown = true
                     if self.videoMode != movie {
                         self.videoMode = movie
+                        if movie { self.photoExportStage = .idle; self.photoSavedDismissToken &+= 1 }
                         self.readings = [:]
+                        self.focusModeOptions = []; self.focusAreaOptions = []
+                        self.focusModeCurrent = nil; self.focusAreaCurrent = nil
+                        self.refreshFocusControls()
+                        if self.micControls.isEmpty == false { self.refreshMicControls() }
                         self.readoutRevision += 1
                         self.wbKelvin = nil
                         self.movieSpecLabel = nil
@@ -1969,10 +2134,16 @@ final class MonitorModel: ObservableObject {
         if !extrasUnsupportedFlash {
             if cam.flashSettingAvailable {
                 if let state = try? cam.flashState() {
+                    let details = try? cam.flashDetails()
                     DispatchQueue.main.async {
                         guard g == self.generation, !self.flashBusy else { return }
                         self.flashSupported = state.writable
-                        if self.flashOn != state.on { self.flashOn = state.on }
+                        if let details {
+                            self.flashChoices = details.choices
+                            self.flashRaw = details.current
+                            self.flashOn = NikonCamera.flashOn(details.current)
+                            self.flashStatus = details.writable ? "机身可调" : "机身当前只读"
+                        } else if self.flashOn != state.on { self.flashOn = state.on }
                     }
                 }
             } else {
@@ -2023,6 +2194,184 @@ final class MonitorModel: ObservableObject {
         }
     }
 
+    /// Reads the body's microphone controls from descriptors. 2-byte standard props use
+    /// describe(); the 4-byte movie sensitivity property uses the Ex descriptor. We never invent
+    /// an option: if the camera lacks/refuses the descriptor, that control is simply absent.
+    func refreshMicControls() {
+        guard connected, camera != nil else { micControls = []; micControlNotice = ""; return }
+        let g = generation
+        micControlNotice = ""
+        worker.async { [weak self] in
+            guard let self, g == self.generation, let cam = self.camera else { return }
+            var list: [MonitorModel.MicrophoneControlDisplay] = []
+            for control in MicrophoneControl.allCases {
+                let low = UInt16(control.code & 0xFFFF)
+                let prop: Ptp.Property?
+                if control.code <= 0xFFFF {
+                    prop = try? cam.describe(low)
+                } else if let d = try? cam.describeExtended(control.code) {
+                    prop = d.property
+                } else {
+                    prop = nil
+                }
+                guard let p = prop, p.writable else { continue }
+                var choices: [MicrophoneChoice] = p.selectableValues().map { .init(raw: $0, label: control.label($0)) }
+                if choices.isEmpty, control == .windNoise, p.range { choices = [.init(raw: 0, label: "关闭"), .init(raw: 1, label: "开启")] }
+                guard !choices.isEmpty else { continue }
+                list.append(.init(control: control, label: control.title, current: p.value, choices: choices))
+            }
+            let available = list
+            DispatchQueue.main.async {
+                guard g == self.generation else { return }
+                self.micControls = available
+                if available.isEmpty {
+                    self.micControlNotice = self.videoMode ? "相机未提供可调麦克风属性" : "请将相机切到视频模式"
+                }
+            }
+        }
+    }
+
+    /// Writes an advertised microphone control value then rereads the descriptor. Extended
+    /// mic sensitivity goes through Nikon's 4-byte Ex write; standard mic level/wind props use
+    /// the ordinary PTP SetDevicePropValue. Refusals restore/refresh the picker with no noise.
+    func setMicControl(_ control: MicrophoneControl, raw: Int64) {
+        guard connected, !micControlBusy, camera != nil else { return }
+        guard let visible = micControls.first(where: { $0.control == control }),
+              visible.choices.contains(where: { $0.raw == raw }) else { return }
+        micControlBusy = true
+        let g = generation
+        worker.async { [weak self] in
+            guard let self, g == self.generation, let cam = self.camera else { return }
+            do {
+                if control.code <= 0xFFFF {
+                    let p = try cam.describe(UInt16(control.code & 0xFFFF))
+                    guard control.accepts(raw, descriptor: p) else { throw PtpSession.Failure.io("不支持该值") }
+                    try cam.setProperty(p, raw)
+                } else {
+                    try cam.setExtendedProperty(control.code, raw)
+                }
+                DispatchQueue.main.async {
+                    guard g == self.generation else { return }
+                    self.micControlBusy = false
+                    self.refreshMicControls()
+                }
+            } catch {
+                let closed = self.session?.isClosed ?? true
+                DispatchQueue.main.async {
+                    guard g == self.generation else { return }
+                    self.micControlBusy = false
+                    if closed { self.fatal(error, g: g); return }
+                    self.micControlNotice = self.describe(error)
+                    self.refreshMicControls()
+                }
+            }
+        }
+    }
+
+    private func activeFocusProperties(movie: Bool) -> (mode: UInt16, areas: [UInt16]) {
+        movie ? (Ptp.Props.movieFocusMode, [Ptp.Props.movieFocusArea])
+              : (Ptp.Props.focusMode, [Ptp.Props.focusArea, Ptp.Props.focusAreaLegacy])
+    }
+
+    /// Reads the active side's FocusMode and AF-area descriptors. Only writable enumerated
+    /// modes the camera actually returns are shown. This drives 设置/右侧「对焦模式」and never
+    /// assumes a mode exists by hardware model.
+    func refreshFocusControls() {
+        guard connected, camera != nil else {
+            focusModeOptions = []; focusAreaOptions = []
+            focusModeCurrent = nil; focusAreaCurrent = nil
+            focusControlEditable = false; focusControlStatus = "未连接相机"
+            return
+        }
+        let g = generation
+        let movie = videoMode
+        focusControlStatus = "正在读取对焦设置…"
+        worker.async { [weak self] in
+            guard let self, g == self.generation, let cam = self.camera else { return }
+            let codes = self.activeFocusProperties(movie: movie)
+            let mp = try? cam.describe(codes.mode)
+            let ap = codes.areas.compactMap { code -> Ptp.Property? in
+                guard let p = try? cam.describe(code) else { return nil }
+                return p.writable ? p : nil
+            }.first
+            let modeLabels = (mp?.writable ?? false) ? FocusControls.focusModeLabels(choices: mp?.selectableValues() ?? [], movie: movie) : []
+            let areaLabels = (ap?.writable ?? false) ? FocusControls.areaLabels(choices: ap?.selectableValues() ?? [], movie: movie) : []
+            let modeCurrent = mp.flatMap { p in p.selectableValues().contains(p.value) ? CameraReadout.focusModeLabel(p.value, movie: movie) : nil }
+            let areaCurrent = ap.map { CameraReadout.focusAreaLabel($0.value, movie: movie) }
+            DispatchQueue.main.async {
+                guard g == self.generation, self.videoMode == movie else { return }
+                self.focusModeOptions = modeLabels
+                self.focusAreaOptions = areaLabels
+                self.focusModeCurrent = modeCurrent
+                self.focusAreaCurrent = areaCurrent
+                self.focusControlEditable = !modeLabels.isEmpty || !areaLabels.isEmpty
+                self.focusControlStatus = self.focusControlEditable ? "机身可调" : "机身未提供可写对焦设置"
+            }
+        }
+    }
+
+    /// Writes one focus mode or AF area the active descriptor advertised, then reads it back.
+    /// No unadvertised value is ever sent. The camera validates the pairing (some modes allow
+    /// only some areas); a refusal is shown instead of silently changing the picker.
+    func setFocusChoice(label: String, isArea: Bool) {
+        guard connected, !focusControlBusy, camera != nil else { return }
+        let movie = videoMode
+        let g = generation
+        focusControlBusy = true
+        focusControlStatus = "正在写入…"
+        worker.async { [weak self] in
+            guard let self, g == self.generation, let cam = self.camera else { return }
+            let codes = self.activeFocusProperties(movie: movie)
+            do {
+                if isArea {
+                    var chosen: (Ptp.Property, Int64)?
+                    for code in codes.areas {
+                        guard let p = try? cam.describe(code), p.writable else { continue }
+                        if let value = FocusControls.areaCode(label, choices: p.selectableValues(), movie: movie) {
+                            chosen = (p, value); break
+                        }
+                    }
+                    guard let (p, value) = chosen else { throw PtpSession.Failure.io("机身当前未提供该对焦区域") }
+                    try cam.setProperty(p, value)
+                } else {
+                    let p = try cam.describe(codes.mode)
+                    guard p.writable, let value = FocusControls.focusModeCode(label, movie: movie),
+                          p.selectableValues().contains(value) else {
+                        throw PtpSession.Failure.io("机身当前不允许该对焦模式")
+                    }
+                    try cam.setProperty(p, value)
+                }
+                // Re-read before confirming to the user. The body may narrow choices (e.g. AF-C).
+                let mp = try? cam.describe(codes.mode)
+                let ap = codes.areas.compactMap { code -> Ptp.Property? in try? cam.describe(code) }.first
+                let actualMode = mp.flatMap { p in p.selectableValues().contains(p.value) ? CameraReadout.focusModeLabel(p.value, movie: movie) : nil }
+                let actualArea = ap.map { CameraReadout.focusAreaLabel($0.value, movie: movie) }
+                DispatchQueue.main.async {
+                    guard g == self.generation else { return }
+                    self.focusControlBusy = false
+                    if let actualMode { self.focusModeCurrent = actualMode }
+                    if let actualArea { self.focusAreaCurrent = actualArea }
+                    self.focusControlStatus = ""
+                    self.log.add("对焦设置: \(isArea ? "区域" : "模式") → \(label)")
+                    self.toast = "对焦\(isArea ? "区域" : "模式")：\(label)"
+                }
+                DispatchQueue.main.async { self.refreshFocusControls() }
+            } catch {
+                let closed = self.session?.isClosed ?? true
+                DispatchQueue.main.async {
+                    guard g == self.generation else { return }
+                    self.focusControlBusy = false
+                    if closed { self.fatal(error, g: g); return }
+                    let msg = self.describe(error)
+                    self.focusControlStatus = "写入失败：\(msg)"
+                    self.toast = "对焦设置失败：\(msg)"
+                    self.log.add("对焦设置失败: \(msg)")
+                    self.refreshFocusControls()
+                }
+            }
+        }
+    }
+
     /// Re-reads the flash mode property and whether the body currently allows changing it.
     func refreshFlash() {
         guard connected, camera != nil else { flashSupported = nil; return }
@@ -2035,10 +2384,20 @@ final class MonitorModel: ObservableObject {
             }
             do {
                 let state = try cam.flashState()
+                // Read the full descriptor on the worker, never from the main-queue closure.
+                let details = try? cam.flashDetails()
                 DispatchQueue.main.async {
                     guard g == self.generation, !self.flashBusy else { return }
                     self.flashSupported = state.writable
-                    self.flashOn = state.on
+                    if let details {
+                        self.flashChoices = details.choices
+                        self.flashRaw = details.current
+                        self.flashOn = NikonCamera.flashOn(details.current)
+                        self.flashStatus = details.writable ? "机身可调" : "机身当前只读"
+                    } else {
+                        self.flashOn = state.on
+                        self.flashStatus = state.writable ? "机身可调（未读取模式列表）" : "机身当前只读"
+                    }
                 }
             } catch {
                 DispatchQueue.main.async { if g == self.generation { self.flashSupported = false } }
@@ -2046,57 +2405,68 @@ final class MonitorModel: ObservableObject {
         }
     }
 
-    /// Writes FlashMode on the body and reports the result; reverts the switch on failure.
-    func toggleFlash() {
-        guard connected, !rapidActive, !flashBusy, flashSupported != false else { return }
-        let want = !flashOn
-        let previous = flashOn
+    /// Writes one exact FlashMode choice returned by the body descriptor (0x500C); reads the
+    /// property back. The picker in Settings exposes every mode the camera advertises (Off,
+    /// Fill, Rear, Slow, Red-eye, Red-eye slow and any body-specific codes), never an invented
+    /// flash-compensation value because Nikon's standard flash power property is not available
+    /// in OpenCine or this PTP vocabulary.
+    func setFlashMode(_ raw: Int64) {
+        guard connected, !flashBusy, flashSupported != false else { return }
+        guard flashChoices.contains(where: { $0.raw == raw }) else { return }
+        let previous = flashRaw
         flashBusy = true
+        flashStatus = "正在写入闪光灯模式…"
         let g = generation
         worker.async { [weak self] in
             guard let self, g == self.generation, let cam = self.camera else { return }
             do {
-                try cam.setFlash(on: want)
-                let actual = (try? cam.propertyValue(Ptp.PROP_FLASH_MODE)).map { NikonCamera.flashOn($0) }
+                try cam.setFlashMode(raw)
+                let actual = try cam.flashDetails()
                 DispatchQueue.main.async {
                     guard g == self.generation else { return }
                     self.flashBusy = false
-                    self.flashOn = actual ?? want
-                    self.flashSupported = true
-                    self.log.add("闪光灯: \(self.flashOn ? "开" : "关")")
-                    self.setStatus(self.flashOn ? "闪光灯已开启" : "闪光灯已关闭", "闪光模式由机身回报")
+                    self.flashChoices = actual.choices
+                    self.flashRaw = actual.current
+                    self.flashOn = NikonCamera.flashOn(actual.current)
+                    self.flashSupported = actual.writable
+                    let label = NikonCamera.flashModeLabel(actual.current)
+                    self.flashStatus = ""
+                    self.log.add("闪光灯模式: \(label)")
+                    self.setStatus("", "")
                 }
             } catch {
                 let closed = self.session?.isClosed ?? true
                 DispatchQueue.main.async {
                     guard g == self.generation else { return }
                     self.flashBusy = false
-                    self.flashOn = previous
+                    self.flashRaw = previous
                     if closed { self.fatal(error, g: g); return }
                     let msg = self.describe(error)
-                    self.log.add("闪光灯设置失败: \(msg)")
-                    self.setStatus("闪光灯设置失败", msg)
-                    self.alert = CameraAlert(title: "闪光灯", message: msg)
+                    self.flashStatus = "写入失败：\(msg)"
+                    self.log.add("闪光灯模式设置失败: \(msg)")
+                    self.toast = "闪光灯模式写入失败：\(msg)"
                     self.refreshFlash()
                 }
             }
         }
     }
 
-    /// Centre shutter key. 拍摄 = photo capture / movie start-stop (as before);
-    /// 静帧 = save the current monitor frame (LUT baked in when preview is on) to Photos.
-    func shutterTapped() {
-        switch shutterMode {
-        case .still:
-            saveMonitorFrame(includeLut: true)
-        case .capture:
-            if videoMode {
-                let recording = self.recording == .recording || self.recording == .startAccepted || self.recording == .stopAccepted
-                if recording { stopMovie() } else { startMovie() }
-            } else {
-                capture()
-            }
+    /// Simple off ↔ previous-on switch kept for programmatic callers. It picks the body's
+    /// front-curtain fill (0x8010) only when its descriptor offers that mode.
+    func toggleFlash() {
+        if flashOn {
+            setFlashMode(0x0002)
+        } else if flashChoices.contains(where: { $0.raw == 0x8010 }) {
+            setFlashMode(0x8010)
+        } else if let first = flashChoices.first(where: { $0.isOn }) {
+            setFlashMode(first.raw)
         }
+    }
+
+    /// Settings → 闪光灯 displays the body's authoritative descriptor (label and exact raw value).
+    var flashCurrentLabel: String {
+        guard let raw = flashRaw else { return flashOn ? "已开启" : "关闭" }
+        return NikonCamera.flashModeLabel(raw)
     }
 
     /// Real remaining still frames for the photo-mode storage tile: `FreeSpaceInImages`
@@ -2119,188 +2489,297 @@ final class MonitorModel: ObservableObject {
         return RecordEstimator.durationText(seconds: seconds)
     }
 
-    // MARK: - Shutter press (photo mode): tap = one frame, hold in a continuous drive = burst
-    //
-    // Built on `ShutterHoldState` (OpenCine `StillShutterHold`) with one extra guarantee this
-    // body needs: a remote release can latch into a run regardless of the drive dial, so the
-    // press is always stoppable.
-    //   finger-down → plain single-frame release (0x9207);
-    //   poll DeviceReady (0x90C8) until the frame completes;
-    //   finger still down + continuous drive → open the remote-mode bracket (best effort) and send
-    //   the next release; repeat while held;
-    //   finger-up → after a short grace period TerminateCapture (0x920C) ends whatever is still
-    //   running, first release or chained run alike, so nothing can ever fire unattended;
-    //   a second press while a press is active also terminates it (like ending a bulb exposure).
+    // MARK: - Photo shutter: single RAW → LUT → JPEG → Photos; movie shutter stays untouched
 
-    private let burstLock = NSLock()
-    private var burstHoldRequested = false
-    private var burstLoopActive = false
-    private var burstStopRequested = false
+    /// Centre shutter: video starts/stops recording exactly as before. In photo mode a single tap
+    /// is ONE RAW exposure, then the new NEF is downloaded, truly demosaiced, graded with the
+    /// current LUT and exported as a JPEG to Photos. No hold, burst or monitor-frame fallback.
+    func shutterTapped() {
+        if videoMode { toggleMovieRecording(); return }
+        captureGradedRawToPhotos()
+    }
 
-    /// Finger-down on the shutter key in photo mode. Starts the press: the first frame is released
-    /// immediately, exactly like a tap, so a quick tap never loses it. A press that arrives while
-    /// a previous one is still running asks that run to stop instead of starting another.
-    func shutterPressed() {
-        burstLock.lock()
-        if burstLoopActive {
-            // Second press ends the run in flight (bulb / latched burst), like OpenZCine.
-            burstStopRequested = true
-            burstHoldRequested = false
-            burstLock.unlock()
-            log.add("快门: 再次按下，停止当前释放")
-            worker.async { [weak self] in self?.camera?.terminateCapture() }
-            return
+    private func toggleMovieRecording() {
+        let recording = self.recording == .recording || self.recording == .startAccepted || self.recording == .stopAccepted
+        if recording { stopMovie() } else { startMovie() }
+    }
+
+    private var photoSavedDismissToken: UInt64 = 0
+
+    /// The successful confirmation is transient: hide it automatically after a short read time.
+    /// A repeated export, a newer saved job, disconnect, or mode switch cannot be dismissed by
+    /// an older timer because every state change bumps the token.
+    #if DEBUG
+    /// Screenshot/fixture hook only: exercise the same transient saved banner as production.
+    func debugPhotoSavedBanner() { announcePhotoSaved() }
+    #endif
+    private func announcePhotoSaved(thenDismissAfter seconds: Double = 3.5) {
+        photoSavedDismissToken &+= 1
+        let token = photoSavedDismissToken
+        photoExportStage = .saved
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
+            guard let self, token == self.photoSavedDismissToken,
+                  self.photoExportStage == .saved else { return }
+            self.photoExportStage = .idle
         }
-        let allowed = connected && !busy && !rapidActive && camera != nil && !videoMode && shutterMode == .capture
-        guard allowed else { burstLock.unlock(); return }
-        burstLoopActive = true
-        burstHoldRequested = true
-        burstStopRequested = false
-        burstLock.unlock()
+    }
+
+    /// Called on the main actor. Failures are surfaced in the capture status chip (not `toast`,
+    /// which has no persistent view on the monitor page). The RAW stays on the card on any later
+    /// failure; the UI never claims a JPEG was saved unless PhotoKit confirmed the write.
+    func captureGradedRawToPhotos() {
+        guard photoExportStage.active == false else { return }
+        guard !videoMode else { failPhotoExport(.notPhotoMode); return }
+        guard connected, let cam = camera else { failPhotoExport(.notConnected); return }
+        guard !busy, recording != .recording, recording != .startAccepted, recording != .stopAccepted else { failPhotoExport(.busy); return }
+        closeExposure()
         let g = generation
-        burstHolding = true
-        busy = true
+        let token = claimBusy()
+        // Capture the grade and naming inputs at finger-down. Changing the LUT while the card is
+        // downloading does not alter the photo already requested.
+        let currentLut = (lutEnabled && activeLut?.id != LutPreset.identityID) ? activeLut : nil
+        let grade = currentLut?.lut
+        let strength = Float(lutStrength) / 100
+        let applyGrade = PhotoExportPolicy.appliesLut(entryID: activeLut?.id, strength: lutStrength, enabled: lutEnabled)
+        let lutName = activeLut?.name ?? ""
+        photoSavedDismissToken &+= 1
+        photoExportStage = .preparing
+        log.add("RAW→JPEG: 开始单张拍摄，LUT \(applyGrade ? lutName : "无")，强度 \(lutStrength)%")
         worker.async { [weak self] in
-            guard let self, g == self.generation, let cam = self.camera else {
-                self?.finishBurstHold(g, 0)
-                return
+            guard let self, g == self.generation, let cam = self.camera else { return }
+            var restore: (quality: Int64, release: Int64)?
+            var stage = PhotoExportStage.preparing
+            func update(_ next: PhotoExportStage) {
+                stage = next
+                DispatchQueue.main.async { if g == self.generation { self.photoExportStage = next } }
             }
-            let raw = cam.rawPropertyValue(CameraReadout.release.code(movie: false))
-            let continuous = CameraReadout.isContinuousRelease(raw)
-            self.log.add("快门: 按下 · 释放模式 \(raw.map { "\(CameraReadout.releaseModeLabel($0)) (\(Ptp.hex(UInt16(truncatingIfNeeded: $0))))" } ?? "读取失败") · \(continuous ? "按住连拍" : "单张")")
-            var press = ShutterHoldState(continuousDrive: continuous)
-            self.runShutterPress(&press, cam: cam, g: g, bracketOpen: false)
-        }
-    }
-
-    /// Finger-up. The press loop ends whatever is still running after a short grace period, so a
-    /// tap keeps its frame while a held burst stops the moment the finger lifts.
-    func shutterReleased() {
-        burstLock.lock()
-        let active = burstLoopActive
-        let held = burstHoldRequested
-        burstHoldRequested = false
-        burstLock.unlock()
-        if active && held { log.add("快门: 松开") }
-    }
-
-    private func burstStillHeld() -> Bool {
-        burstLock.lock(); defer { burstLock.unlock() }
-        return burstHoldRequested && !burstStopRequested
-    }
-
-    /// Sends one release and polls DeviceReady until it completes, then chains while held.
-    /// Runs entirely on the worker queue; every exit path closes the bracket and the press.
-    private func runShutterPress(_ press: inout ShutterHoldState, cam: NikonCamera, g: Int, bracketOpen: Bool) {
-        var bracketOpen = bracketOpen
-        defer {
-            if bracketOpen { cam.endBurstBracket() }
-            _ = press.fingerUp()
-            finishBurstHold(g, press.burstRuns)
-        }
-        guard g == generation, burstStillHeld() else { return }
-        // Capture can be refused with DeviceBusy right after a previous run; retry briefly.
-        var sent = false
-        for attempt in 0..<6 {
+            func finish(_ error: PhotoCaptureError, detail: String? = nil) {
+                DispatchQueue.main.async {
+                    guard g == self.generation else { return }
+                    self.releaseBusy(token: token)
+                    self.failPhotoExport(error, detail: detail)
+                }
+            }
             do {
-                try cam.capture()
-                sent = true
-                break
-            } catch PtpSession.Failure.camera(let code) where (code == Ptp.BUSY || code == 0xA004) && attempt < 5 {
-                Thread.sleep(forTimeInterval: 0.08)
-                continue
+                // 1. Read a baseline first, so every new handle belongs to this exposure (also
+                //    when a body never sends ObjectAdded). Use the same raw-only quality switch
+                //    for all drive modes; this is a single card exposure, never a burst bracket.
+                let baseline = try Set(cam.objectHandles())
+                let quality = try cam.describe(CameraReadout.quality.code(movie: false))
+                let release = try cam.describe(CameraReadout.release.code(movie: false))
+                restore = (quality.value, release.value)
+                if quality.value != 7 {
+                    guard let target = PhotoExportPolicy.rawQuality(descriptor: quality) else {
+                        throw PhotoCaptureError.qualityUnavailable
+                    }
+                    try cam.setProperty(quality, target)
+                }
+                let actualQuality = try cam.describe(CameraReadout.quality.code(movie: false))
+                guard actualQuality.value == 7 else { throw PhotoCaptureError.qualityUnavailable }
+                if release.value != 1 {
+                    guard let target = PhotoExportPolicy.singleRelease(descriptor: release) else {
+                        throw PhotoCaptureError.singleDriveUnavailable
+                    }
+                    try cam.setProperty(release, target)
+                }
+                let actualRelease = try cam.describe(CameraReadout.release.code(movie: false))
+                guard actualRelease.value == 1 else { throw PhotoCaptureError.singleDriveUnavailable }
+                guard g == self.generation else { return }
+                update(.releasing)
+                // A plain one-frame release. No ShutterHoldState, hold gate, chained release or
+                // Begin/End burst bracket. If the body is in CH the selected RAW quality matters;
+                // never claim burst continues. Poll the exact OpenCine response codes.
+                try self.releaseOnePhoto(cam, g: g)
+                update(.waitingFile)
+                let raw = try self.waitForNewRaw(cam, baseline: baseline, g: g, update: update)
+                update(.decoding)
+                let data = try self.downloadRaw(raw, cam: cam, g: g, update: update)
+                try self.exportRawPhoto(data, info: raw, grade: applyGrade ? grade : nil,
+                                         strength: strength, g: g, update: update) { ok in
+                    DispatchQueue.main.async {
+                        guard g == self.generation else { return }
+                        self.releaseBusy(token: token)
+                        self.photoSavedDismissToken &+= 1
+                        if ok { self.announcePhotoSaved() }
+                        else { self.failPhotoExport(.photoSaveFailed) }
+                    }
+                }
             } catch {
-                let closed = session?.isClosed ?? true
-                log.add("拍照失败 \(describe(error))")
-                if closed { DispatchQueue.main.async { self.fatal(error, g: g) } }
-                else { DispatchQueue.main.async { if g == self.generation { self.toast = "相机拒绝拍照：\(self.describe(error))" } } }
+                // Always restore the original camera still format, even after a capture/download
+                // error. On cancellation just best-effort restore; no UI from a stale job.
+                if let restore { self.restorePhotoSettings(cam, quality: restore.quality, release: restore.release, g: g) }
+                guard g == self.generation else { return }
+                if error is CancellationError { return }
+                let mapped: PhotoCaptureError
+                if let e = error as? PhotoCaptureError { mapped = e }
+                else if case .preparing = stage { mapped = .captureSetupFailed }
+                else if case .releasing = stage { mapped = .releaseTimedOut }
+                else if case .downloading = stage { mapped = .rawTransferInvalid }
+                else if case .saving = stage { mapped = .photoSaveFailed }
+                else { mapped = .rawDecodeFailed }
+                self.log.add("RAW→JPEG: 失败 \(self.describe(error))")
+                finish(mapped, detail: self.describe(error))
                 return
             }
+            // Normal return: restore before declaring saved so the top bar and next shot use the
+            // original JPEG setting, never our temporary RAW-only mode.
+            if let restore { self.restorePhotoSettings(cam, quality: restore.quality, release: restore.release, g: g) }
         }
-        guard sent else {
-            log.add("拍照失败 相机忙")
-            DispatchQueue.main.async { if g == self.generation { self.toast = "相机忙，请稍后再试" } }
-            return
+    }
+    private func restorePhotoSettings(_ cam: NikonCamera, quality original: Int64, release originalRelease: Int64, g: Int) {
+        // Restore release first: the body is single-frame while restoring the user's original
+        // continuous mode, so no capture can remain latched from this job. Quality then goes
+        // back to the original JPEG / RAW+JPEG setting. Each writes only if the readback differs.
+        if let r = try? cam.describe(CameraReadout.release.code(movie: false)), r.value != originalRelease {
+            do { try cam.setProperty(r, originalRelease) }
+            catch { log.add("RAW→JPEG: 恢复释放模式失败 \(describe(error))") }
         }
-        let grace: TimeInterval = 0.6        // finger-up right after release: let the frame finish
-        let hardCap: TimeInterval = 8.0     // a release never completing: stop it unattended
-        var attempts = 0
-        var terminated = false
+        if let q = try? cam.describe(CameraReadout.quality.code(movie: false)), q.value != original {
+            do { try cam.setProperty(q, original) }
+            catch { log.add("RAW→JPEG: 恢复画质失败 \(describe(error))") }
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard g == self?.generation else { return }
+            self?.refreshPhotoQualityAfterRestore()
+        }
+    }
+    private func refreshPhotoQualityAfterRestore() {
+        guard let cam = camera, !videoMode else { return }
+        if let p = try? cam.describe(CameraReadout.quality.code(movie: false)) {
+            updateReading(.quality, formatProperty(.quality, p.value, movie: false))
+        }
+    }
+    private func failPhotoExport(_ error: PhotoCaptureError, detail: String? = nil) {
+        let text = detail ?? error.errorDescription ?? "拍摄失败"
+        photoSavedDismissToken &+= 1
+        photoExportStage = .failed(text)
+        log.add("RAW→JPEG: \(text)")
+    }
+
+    /// One release via the camera's capture op; no automatic retry after an ambiguous transport
+    /// result (repeating a release can duplicate a photo on the card). Poll DeviceReady until
+    /// OpenCine's .complete. A busy response during capture can be retried before the send only.
+    private func releaseOnePhoto(_ cam: NikonCamera, g: Int) throws {
+        var sent = false
+        for attempt in 0..<4 {
+            guard g == generation else { return }
+            do { try cam.capture(); sent = true; break }
+            catch let e as PtpSession.Failure {
+                if case .camera(let code) = e, (code == Ptp.BUSY || code == 0xA004), attempt < 3 {
+                    Thread.sleep(forTimeInterval: 0.12); continue
+                }
+                throw e
+            }
+        }
+        guard sent else { throw PhotoCaptureError.releaseTimedOut }
+        let start = Date()
         while g == generation {
-            Thread.sleep(forTimeInterval: 0.12)
-            attempts += 1
-            let held = burstStillHeld()
-            // Finger lifted (or a second press) while something is still running: after the grace
-            // period terminate it. This covers the first release too, because this body latches a
-            // remote release into a run regardless of the drive dial.
-            if !held && !terminated && Double(attempts) * 0.12 >= grace {
-                terminated = true
-                cam.terminateCapture()
-                log.add("快门: 已发送停止释放")
-            }
-            if Double(attempts) * 0.12 >= hardCap && !terminated {
-                terminated = true
-                cam.terminateCapture()
-                log.add("快门: 释放超时，已发送停止")
-            }
             switch cam.stillReleaseState() {
-            case .inProgress, .openShutter:
-                continue
-            case .complete:
-                if terminated { return }
-                guard burstStillHeld(), press.releaseCompleted() else { return }
-                // Finger still down in a continuous drive: chain a burst run. The bracket is best
-                // effort — a refusal (release / AF settling) still lets the run fire.
-                if !bracketOpen {
-                    do { bracketOpen = try cam.beginBurstBracket() }
-                    catch { log.add("连拍: 开启远程模式失败 \(describe(error))") }
-                    if bracketOpen { log.add("连拍: 第 \(press.burstRuns) 段 · 远程模式 + 连拍上限已开启") }
-                }
-                do {
-                    try cam.capture()
-                } catch {
-                    let closed = session?.isClosed ?? true
-                    log.add("连拍: 续拍失败 \(describe(error))")
-                    if closed { DispatchQueue.main.async { self.fatal(error, g: g) } }
-                    return
-                }
-                attempts = 0
-                terminated = false
+            case .complete: return
+            case .openShutter, .inProgress:
+                if Date().timeIntervalSince(start) > 180 { throw PhotoCaptureError.releaseTimedOut }
+                Thread.sleep(forTimeInterval: 0.15)
             case .failed:
-                // Quiet when a finger-up already terminated the run.
-                if !terminated && press.burstRuns == 0 {
-                    log.add("拍照: 机身未完成释放")
-                    DispatchQueue.main.async { if g == self.generation { self.toast = "相机未能完成拍照" } }
-                }
-                return
+                if Date().timeIntervalSince(start) > 2 { throw PhotoCaptureError.releaseTimedOut }
+                Thread.sleep(forTimeInterval: 0.15)
             }
         }
     }
 
-    /// Ends the press on the main queue: clears the busy gate and reports the run count.
-    private func finishBurstHold(_ g: Int, _ runs: Int) {
-        burstLock.lock()
-        burstLoopActive = false
-        burstHoldRequested = false
-        burstStopRequested = false
-        burstLock.unlock()
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            if g == self.generation {
-                self.busy = false
-                self.burstHolding = false
+    /// Diff card listings against the baseline. ObjectAdded is not guaranteed on every body or
+    /// channel, so diffing is authoritative. A late RAW object first appears with size 0 or the
+    /// wrong object info: retry until its RAW suffix and positive size have settled (bounded 90s
+    /// = a slow UHS card at full RAW+JPEG can take many seconds). The new object must be RAW;
+    /// a JPEG/HEIF is never used as a substitute for the requested RAW.
+    private func waitForNewRaw(_ cam: NikonCamera, baseline: Set<UInt32>, g: Int,
+                               update: (PhotoExportStage) -> Void) throws -> Ptp.ObjectInfo {
+        let deadline = Date().addingTimeInterval(90)
+        var poll = 0
+        while g == generation, Date() < deadline {
+            poll += 1
+            // Unfiltered GetObjectHandles lists objects on every card. Using one consistent
+            // all-card listing for baseline and diff avoids misclassifying an old file as new
+            // when one card's storage-filtered listing fails transiently.
+            guard let handles = try? cam.objectHandles() else {
+                Thread.sleep(forTimeInterval: 0.20); continue
             }
-            if runs > 0 {
-                self.log.add("连拍结束: 共 \(runs + 1) 次释放")
-                if g == self.generation { self.setStatus("连拍结束", "共 \(runs + 1) 次释放") }
+            var seen = Set<UInt32>()
+            let fresh = PhotoExportPolicy.newObjects(before: baseline, after: handles).filter { seen.insert($0).inserted }
+            for handle in fresh {
+                guard g == generation else { throw CancellationError() }
+                guard let info = try? cam.objectInfo(handle), PhotoExportPolicy.isRawObject(info),
+                      info.size > 8192 else { continue }
+                return info
             }
+            if poll % 4 == 0 { update(.waitingFile) }
+            Thread.sleep(forTimeInterval: 0.20 + Double(min(poll, 5)) * 0.03)
         }
+        if g != generation { throw CancellationError() }
+        throw PhotoCaptureError.noNewRaw
+    }
+
+    /// Full RAW transfer (not the embedded JPEG that the browser can show cheaply). The download
+    /// is explicitly counted; a short read is an error, never silently flagged as decoded data.
+    /// Retry only a failed transfer of the SAME new object, never the camera release.
+    private func downloadRaw(_ info: Ptp.ObjectInfo, cam: NikonCamera, g: Int,
+                             update: (PhotoExportStage) -> Void) throws -> Data {
+        guard info.size > 0, info.size <= 256 * 1024 * 1024 else { throw PhotoCaptureError.rawTransferInvalid }
+        let expected = Int(info.size)
+        var lastError: Error = PhotoCaptureError.rawTransferInvalid
+        for attempt in 0..<3 {
+            guard g == generation else { break }
+            update(.downloading(retries: attempt))
+            var bytes = [UInt8]()
+            bytes.reserveCapacity(expected)
+            do {
+                try cam.copyMedia(info) { bytes.append(contentsOf: $0) }
+                if PhotoExportPolicy.transferIsComplete(expected: Int64(expected), received: bytes.count) { return Data(bytes) }
+                lastError = PhotoCaptureError.rawTransferInvalid
+            } catch { lastError = error }
+        }
+        log.add("RAW→JPEG: 下载失败 \(describe(lastError))")
+        throw PhotoCaptureError.rawTransferInvalid
+    }
+
+    /// Actually decode the NEF with Apple's system RAW processor, not ImageIO's embedded JPEG
+    /// thumbnail. If iOS doesn't support this body/compression, fail with an explanation; never
+    /// label a preview-only output as a processed RAW or publish a lower-resolution substitute.
+    /// Core Image demosaic is followed by a full-resolution offscreen Metal pass using the exact
+    /// monitor LUT atlas, strength and trilinear lookup, then JPEG → PhotoKit.
+    private func exportRawPhoto(_ data: Data, info: Ptp.ObjectInfo, grade: CubeLut?, strength: Float,
+                                g: Int, update: (PhotoExportStage) -> Void,
+                                completion: @escaping (Bool) -> Void) throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".nef")
+        try data.write(to: url, options: .atomic)
+        defer { try? FileManager.default.removeItem(at: url) }
+        // Preserve the camera-authored TIFF/EXIF/ExifAux/GPS/IPTC tags from this very RAW. No
+        // monitor readings or guessed settings are substituted for absent file metadata.
+        let sourceMetadata = PhotoExif.read(source: url)
+        guard let decoded = MonitorModel.decodeRawNef(url) else {
+            log.add("RAW→JPEG: 系统 RAW 解码器不支持此机型/压缩 \(info.name)")
+            throw PhotoCaptureError.rawDecodeFailed
+        }
+        update(.applyingLut)
+        let output: CGImage
+        if let grade {
+            guard let graded = MonitorRenderer.render(cgImage: decoded, lut: grade, strength: strength) else {
+                throw PhotoCaptureError.lutFailed
+            }
+            output = graded
+        } else { output = decoded }
+        let properties = PhotoExif.exportProperties(from: sourceMetadata, appVersion: MonitorModel.appVersionString)
+        guard let jpeg = MonitorModel.jpegData(output, quality: 0.95, properties: properties),
+              PhotoExif.verify(jpeg) else { throw PhotoCaptureError.exportFailed }
+        update(.saving)
+        let name = PhotoExportPolicy.exportName(rawName: info.name)
+        completion(MonitorModel.saveMediaToPhotosData(jpeg, name: name))
     }
 
     // MARK: - Frame application (MonitorScreen.showFrame)
 
     private func applyFrame(_ image: CGImage, pixels: (pixels: [UInt8], width: Int, height: Int),
-                            focus: LiveFrame.Focus?, scopes: ScopeAnalyzer.Snapshot?) {
+                            focus: LiveFrame.Focus?, metadata: NikonLiveMetadata?,
+                            scopes: ScopeAnalyzer.Snapshot?) {
         let now = MonitorModel.now()
         let w = image.width, h = image.height
         var updateMetrics = frameMetrics.isEmpty || !hasFrame
@@ -2317,6 +2796,7 @@ final class MonitorModel: ObservableObject {
         currentImage = image
         currentPixels = pixels
         focusGeometry = focus
+        if self.cameraMetadata != metadata { self.cameraMetadata = metadata }
         if let scopes { self.scopes = scopes }
         // Hand the frame to the Metal renderer straight from here: the pixels are already in
         // memory, so the view no longer has to rasterise the CGImage a second time on the main
@@ -2329,7 +2809,6 @@ final class MonitorModel: ObservableObject {
         if updateMetrics {
             var m = "\(w) × \(h)"
             if displayedFps > 0 { m += String(format: " · %.1f fps", displayedFps) }
-            if zoom2x { m += " · 2×" }
             frameMetrics = m
             // Tell the diagnostic log what the feed is actually doing, but only when it changes
             // noticeably (else this would be a line per second). The body can only serve frames as
@@ -2360,13 +2839,14 @@ final class MonitorModel: ObservableObject {
     // MARK: - Standby photo (shown while no live view is running)
 
     /// Puts the bundled landscape photo into the frame area. Called at launch, after disconnect,
-    /// after EndLive and while protection transfer runs, so the app always opens straight into the
+    /// after EndLive, so the app always opens straight into the
     /// main monitor UI with a populated frame instead of an empty idle screen.
     private func enterStandby() {
         if standbyImage == nil { standbyImage = loadStandbyImage() }
         guard let img = standbyImage else {
             standby = false; hasFrame = false
             currentImage = nil; currentPixels = nil; focusGeometry = nil; scopes = nil
+            cameraMetadata = nil
             frameMetrics = ""; readings = [:]
             return
         }
@@ -2377,6 +2857,7 @@ final class MonitorModel: ObservableObject {
         currentPixels = rgbaPixels(of: img)
         if let px = currentPixels { renderer?.enqueue(pixels: px.pixels, width: px.width, height: px.height) }
         focusGeometry = nil
+        cameraMetadata = nil
         frameStalledSeconds = nil
         frameMetrics = "\(img.width) × \(img.height)"
         readings = [:]
@@ -2554,81 +3035,18 @@ final class MonitorModel: ObservableObject {
         }
     }
 
-    // MARK: - Protection transfer
-
-    func toggleProtectedTransfer() {
-        guard connected, !busy else { return }
-        if rapidActive {
-            let g = generation
-            worker.async { [weak self] in
-                guard let self, g == self.generation else { return }
-                self.protectedTransfer = nil
-                DispatchQueue.main.async { self.finishProtection("保护速传已关闭") }
-            }
-            return
-        }
-        alert = CameraAlert(title: "保护速传",
-                            message: "开启后暂停手机监看并扫描存储卡。等待提示“正在监听保护操作”，再到相机回放中按 A（保护）键。手机将接收新设为保护的照片和视频原件。")
-    }
-
-    func startProtection() {
-        guard connected, !busy, !rapidActive else { return }
-        let g = generation
-        rapidActive = true
-        notice = "正在准备保护速传…"
-        worker.async { [weak self] in
-            guard let self, g == self.generation, let cam = self.camera else { return }
-            do {
-                try cam.prepareProtectedTransfer()
-                self.streaming = false
-                self.nextProtectionStep = 0; self.lastEvents = 0
-                let transfer = ProtectedTransfer(cam, { media in try self.saveProtectedMedia(g, media) },
-                                                 { message in DispatchQueue.main.async { self.notice = message } })
-                self.protectedTransfer = transfer
-                DispatchQueue.main.async {
-                    self.monitoring = false
-                    self.enterStandby()
-                    self.phase = .protection
-                    self.setStatus("保护速传", "在相机的回放界面选择照片或视频")
-                    self.scheduleTick(60)
-                }
-            } catch {
-                let closed = self.session?.isClosed ?? true
-                DispatchQueue.main.async {
-                    if closed { self.fatal(error, g: g); return }
-                    self.streaming = self.streaming && (self.camera?.liveRequested ?? false)
-                    self.monitoring = self.streaming
-                    if !self.streaming { self.enterStandby() }
-                    self.finishProtection("未能开启保护速传：\(self.describe(error))")
-                }
-            }
-        }
-    }
-
-    private func finishProtection(_ message: String) {
-        rapidActive = false
-        phase = streaming ? .streaming : (connected ? .connected : .idle)
-        notice = message
-        setStatus(message, "")
-    }
-
-    private func saveProtectedMedia(_ g: Int, _ media: Ptp.ObjectInfo) throws {
-        guard g == generation, foreground else { throw PtpSession.Failure.io("速传已取消") }
-        guard let cam = camera else { return }
-        var data = [UInt8]()
-        try cam.copyMedia(media) { data.append(contentsOf: $0) }
-        guard let url = MonitorModel.tempFile(name: media.name) else { throw PtpSession.Failure.io("无法创建临时文件") }
-        try Data(data).write(to: url)
-        let ok = MonitorModel.saveMediaToPhotos(url, isVideo: media.isVideo)
-        try? FileManager.default.removeItem(at: url)
-        if !ok { throw PtpSession.Failure.io("相册写入失败") }
-    }
-
     // MARK: - Media page (存储卡中的图像)
 
     /// Bumped whenever the displayed card changes or the library is reset, so a listing that is
     /// still reading the previous card is discarded instead of overwriting the new card's grid.
     private var mediaGeneration: UInt64 = 0
+    /// Separate cancellation token for the full-screen preview read. It is NOT the camera
+    /// connection generation (closing the viewer never affects the camera session). Raising it
+    /// makes queued/completed reads for the previous photo no-ops, so rapid swipes never paint a
+    /// stale image or allow a late close to be overwritten by its earlier async completion.
+    private var mediaPreviewRequest: UInt64 = 0
+    /// A deliberately tiny in-memory window (current + two neighbours) for the full-screen pager.
+    private var mediaPreviewCache: [UInt32: MediaPreview] = [:]
 
     /// Reads the camera card's object list and embedded thumbnails on the serial worker. Only
     /// JPEG/HEIF thumbnails are decoded; videos and RAW keep their name/kind card. Refuses
@@ -2638,7 +3056,7 @@ final class MonitorModel: ObservableObject {
     /// currently selected card is kept if it is still inserted, otherwise the first card is used,
     /// and only that card's handles are listed (`objectHandles(storage:)`).
     func refreshMediaLibrary() {
-        guard connected, !rapidActive, camera != nil else {
+        guard connected, camera != nil else {
             mediaNotice = connected ? "当前状态无法读取存储卡" : "连接相机后可浏览存储卡"
             return
         }
@@ -2699,32 +3117,102 @@ final class MonitorModel: ObservableObject {
     func selectMediaStorage(_ id: UInt32) {
         guard mediaStorageId != id, !mediaLoading else { return }
         mediaStorageId = id
-        mediaItems = []; mediaThumbnails = [:]; mediaNotice = ""; mediaPreview = nil
+        mediaItems = []; mediaThumbnails = [:]; mediaNotice = ""
+        if let url = mediaShareURL { try? FileManager.default.removeItem(at: url) }
+        mediaShareURL = nil
+        mediaPreviewRequest &+= 1
+        mediaPreviewCache.removeAll()
+        mediaPreview = nil
         refreshMediaLibrary()
     }
 
-    /// Loads the full image for one tapped media item into `mediaPreview` (videos and RAW report
-    /// their size instead of decoding).
+    /// Loads the image for one tapped media item into `mediaPreview`. JPEG/HEIF are decoded with
+    /// ImageIO. NEF/NRW first read only the RAW head, locate the largest embedded JPEG using
+    /// OpenCine's `NikonRawPreviewLocator` TIFF walk (shared in `Core/NikonRawPreview.swift`),
+    /// then fetch just that byte range. The embedded preview is a JPEG, so no raw demosaicer is
+    /// used and no GitHub dependency is required. Videos report their size.
     func loadMediaPreview(_ info: Ptp.ObjectInfo) {
-        mediaPreview = MediaPreview(info: info, image: mediaThumbnails[info.handle], loading: true, message: nil)
-        guard connected, !rapidActive, camera != nil else {
+        mediaPreviewRequest &+= 1
+        let request = mediaPreviewRequest
+        if let cached = mediaPreviewCache[info.handle] {
+            mediaPreview = cached
+            return
+        }
+        mediaPreview = MediaPreview(info: info, image: mediaThumbnails[info.handle], loading: true, message: nil,
+                                    shareData: nil, shareFilename: nil)
+        guard connected, camera != nil else {
             mediaPreview?.loading = false
             mediaPreview?.message = "相机未连接"
             return
         }
         let g = generation
         worker.async { [weak self] in
-            guard let self, g == self.generation, let cam = self.camera else { return }
-            var data = [UInt8]()
+            guard let self, g == self.generation, request == self.mediaPreviewRequest, let cam = self.camera else { return }
+            let lower = info.name.lowercased()
+            let isRaw = lower.hasSuffix(".nef") || lower.hasSuffix(".nrw")
             do {
+                if isRaw {
+                    // Read the TIFF head (up to 1 MB) carrying the directories and embedded preview.
+                    var head = [UInt8]()
+                    var previewRange: (offset: UInt32, length: UInt32)?
+                    let fileSize = info.size
+                    if fileSize > 0 {
+                        try cam.copyMediaRange(info, offset: 0, length: min(fileSize, NikonRawPreviewLocator.defaultHeadLength)) { chunk in
+                            if head.count < Int(NikonRawPreviewLocator.defaultHeadLength) {
+                                let take = min(chunk.count, Int(NikonRawPreviewLocator.defaultHeadLength) - head.count)
+                                head.append(contentsOf: chunk.prefix(take))
+                            }
+                        }
+                    }
+                    if let found = NikonRawPreviewLocator.largestPreview(inHead: head, objectSize: fileSize) {
+                        previewRange = (found.offset, found.length)
+                    }
+                    guard let previewRange else {
+                        DispatchQueue.main.async {
+                            guard g == self.generation, request == self.mediaPreviewRequest, self.mediaPreview?.id == info.handle else { return }
+                            self.mediaPreview?.loading = false
+                            self.mediaPreview?.message = "无法读取预览"
+                        }
+                        return
+                    }
+                    var jpeg = [UInt8]()
+                    jpeg.reserveCapacity(Int(previewRange.length))
+                    try cam.copyMediaRange(info, offset: previewRange.offset, length: previewRange.length) { jpeg.append(contentsOf: $0) }
+                    guard let decoded = MonitorModel.decodeImage(jpeg, maxPixel: 4096) else {
+                        DispatchQueue.main.async {
+                            guard g == self.generation, request == self.mediaPreviewRequest, self.mediaPreview?.id == info.handle else { return }
+                            self.mediaPreview?.loading = false
+                            self.mediaPreview?.message = "无法读取预览"
+                        }
+                        return
+                    }
+                    let data = Data(jpeg)
+                    let name = info.name.replacingOccurrences(of: ".NEF", with: ".jpg", options: .caseInsensitive)
+                        .replacingOccurrences(of: ".NRW", with: ".jpg", options: .caseInsensitive)
+                    DispatchQueue.main.async {
+                        guard g == self.generation, request == self.mediaPreviewRequest, self.mediaPreview?.id == info.handle else { return }
+                        self.mediaPreview?.image = decoded
+                        self.mediaPreview?.loading = false
+                        self.mediaPreview?.message = nil
+                        self.mediaPreview?.shareData = data
+                        self.mediaPreview?.shareFilename = name
+                        if let value = self.mediaPreview { self.cacheMediaPreview(value) }
+                    }
+                    return
+                }
+                var data = [UInt8]()
                 try cam.copyMedia(info) { data.append(contentsOf: $0) }
                 let isImage = info.mimeType?.hasPrefix("image/") ?? false
-                if isImage, let image = MonitorModel.decodeImage(data, maxPixel: 1800) {
+                if isImage, let image = MonitorModel.decodeImage(data, maxPixel: 4096) {
+                    let shared = Data(data)
                     DispatchQueue.main.async {
-                        guard g == self.generation, self.mediaPreview?.id == info.handle else { return }
+                        guard g == self.generation, request == self.mediaPreviewRequest, self.mediaPreview?.id == info.handle else { return }
                         self.mediaPreview?.image = image
                         self.mediaPreview?.loading = false
                         self.mediaPreview?.message = nil
+                        self.mediaPreview?.shareData = shared
+                        self.mediaPreview?.shareFilename = info.name
+                        if let value = self.mediaPreview { self.cacheMediaPreview(value) }
                     }
                 } else {
                     let size = MonitorModel.byteText(Int64(data.count))
@@ -2732,14 +3220,14 @@ final class MonitorModel: ObservableObject {
                         ? "视频文件 · \(size)（请在机身或系统相册中播放）"
                         : "该格式无法在 App 内解码预览 · \(size)"
                     DispatchQueue.main.async {
-                        guard g == self.generation, self.mediaPreview?.id == info.handle else { return }
+                        guard g == self.generation, request == self.mediaPreviewRequest, self.mediaPreview?.id == info.handle else { return }
                         self.mediaPreview?.loading = false
                         self.mediaPreview?.message = message
                     }
                 }
             } catch {
                 DispatchQueue.main.async {
-                    guard g == self.generation, self.mediaPreview?.id == info.handle else { return }
+                    guard g == self.generation, request == self.mediaPreviewRequest, self.mediaPreview?.id == info.handle else { return }
                     self.mediaPreview?.loading = false
                     self.mediaPreview?.message = "读取失败：\(self.describe(error))"
                 }
@@ -2747,9 +3235,87 @@ final class MonitorModel: ObservableObject {
         }
     }
 
-    func closeMediaPreview() { mediaPreview = nil }
+    /// Cache only complete, successfully decoded photos while the viewer is showing. Keep one
+    /// current and the two adjacent positions so a quick back/forward swipe is instant; all other
+    /// entries are dropped. This is a small bound regardless of the card size.
+    private func cacheMediaPreview(_ value: MediaPreview) {
+        guard mediaPreview?.id == value.id else { return }
+        mediaPreviewCache[value.id] = value
+        let neighbours = Set([mediaPreviewIndex ?? 0, (mediaPreviewIndex ?? 0) - 1, (mediaPreviewIndex ?? 0) + 1])
+            .filter { mediaItems.indices.contains($0) }
+            .map { mediaItems[$0].handle }
+        let keep = Set(neighbours).union([mediaPreview?.id].compactMap { $0 })
+        mediaPreviewCache = mediaPreviewCache.filter { keep.contains($0.key) }
+    }
 
-    /// Decodes JPEG/HEIF bytes into a downsampled `CGImage` (thumbnails 360 px, preview 1800 px).
+    /// Saves the image currently displayed in the media preview into Photos. For NEF/NRW this
+    /// is the embedded JPEG preview shown on screen (the RAW itself is not converted). Works for
+    /// JPEG, HEIF and RAW previews, and reports the outcome in the app's toast.
+    func quickSaveMediaPreview() {
+        guard let preview = mediaPreview, let data = preview.shareData, !mediaSaveRunning else { return }
+        mediaSaveRunning = true
+        let ext = (preview.shareFilename ?? "image.jpg").lowercased().hasSuffix(".heic") ? "heic" : "jpg"
+        let name = "NikonMonitor-\(Int(Date().timeIntervalSince1970 * 1000)).\(ext)"
+        let success: (Bool) -> Void = { [weak self] ok in
+            DispatchQueue.main.async {
+                self?.mediaSaveRunning = false
+                self?.toast = ok ? "已保存到系统相册" : "无法保存到相册，请在系统设置中允许照片访问"
+            }
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            MonitorModel.saveToPhotos(data, name: name, completion: success)
+        }
+    }
+
+    /// Opens the system share sheet for the image currently in the media preview: use it for
+    /// AirDrop, Files/Photos, Mail or any installed app that accepts images. JPEG and HEIF are
+    /// shared in original encoding; NEF shares its embedded JPEG preview (same image on screen).
+    func shareMediaPreview() {
+        guard let preview = mediaPreview, let data = preview.shareData else { return }
+        let rawName = preview.shareFilename ?? "image.jpg"
+        let name = rawName.contains(".") ? rawName : rawName + ".jpg"
+        let ext = (name as NSString).pathExtension.lowercased()
+        let existing = mediaShareURL
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + "-" + name)
+        do {
+            try data.write(to: url, options: .atomic)
+            mediaShareURL = url
+            if let existing, existing != url { try? FileManager.default.removeItem(at: existing) }
+        } catch {
+            toast = "无法准备共享文件：\(error.localizedDescription)"
+        }
+    }
+
+    /// Calls after the system share sheet closes: removes the temporary export file.
+    func discardMediaShareFile() {
+        if let url = mediaShareURL { try? FileManager.default.removeItem(at: url) }
+        mediaShareURL = nil
+    }
+
+    func closeMediaPreview() {
+        mediaPreviewRequest &+= 1
+        discardMediaShareFile()
+        mediaPreview = nil
+    }
+
+    /// Index of the current media preview inside the displayed card order. Nil when no preview.
+    var mediaPreviewIndex: Int? {
+        guard let id = mediaPreview?.id else { return nil }
+        return mediaItems.firstIndex { $0.handle == id }
+    }
+
+    /// Move to the neighbouring photo/video inside the current card listing, preserving order.
+    /// Used by the full-screen viewer's swipe and previous/next buttons. Returns false at an end.
+    @discardableResult
+    func stepMediaPreview(_ delta: Int) -> Bool {
+        guard let index = mediaPreviewIndex else { return false }
+        let target = index + delta
+        guard mediaItems.indices.contains(target) else { return false }
+        loadMediaPreview(mediaItems[target])
+        return true
+    }
+
+    /// Decodes JPEG/HEIF bytes into a downsampled `CGImage` (thumbnails 360 px, preview up to 4096 px).
     static func decodeImage(_ bytes: [UInt8], maxPixel: Int) -> CGImage? {
         guard !bytes.isEmpty,
               let src = CGImageSourceCreateWithData(Data(bytes) as CFData, nil) else { return nil }
@@ -2771,8 +3337,27 @@ final class MonitorModel: ObservableObject {
 
     // MARK: - Lifecycle
 
+    /// Phone gyro capture follows the camera's own REC state (OpenCine GyroTakeSession):
+    /// the body decides when a take starts/stops; the recorder writes GCSV around it. No PTP
+    /// command is sent and the main live-view path is untouched.
+    private func syncGyroRecording() {
+        let rec = recording == .recording || recording == .startAccepted
+        guard rec != gyroLastRecording else { return }
+        gyroLastRecording = rec
+        GyroRecorder.shared.recordingChanged(rec)
+    }
+
+    /// Called after Settings toggles 陀螺仪记录 on; if the body is already recording, open a
+    /// take for the current state instead of waiting for the next REC transition.
+    func gyroSettingChanged(_ on: Bool) {
+        GyroRecorder.shared.setEnabled(on)
+        gyroLastRecording = false
+        if on { syncGyroRecording() }
+    }
+
     func appDidEnterBackground() {
         foreground = false
+        GyroRecorder.shared.setEnabled(false)
         if !pickingDocument, connected || connecting {
             disconnect(title: "监看已暂停", detail: "返回后可重新连接，录像状态请查看机身")
         }
@@ -2780,6 +3365,13 @@ final class MonitorModel: ObservableObject {
 
     func appWillEnterForeground() {
         foreground = true
+        // Gyroscope logging is opt-in from Settings → 陀螺仪记录. If already enabled, resume the
+        // sensor stream and re-arm take observation after the foreground transition.
+        if UserDefaults.standard.bool(forKey: "gyro.logging.enabled") {
+            GyroRecorder.shared.setEnabled(true)
+        }
+        gyroLastRecording = false
+        if GyroRecorder.shared.enabled { syncGyroRecording() }
         // A fresh foreground clears earlier failures and an explicit disconnect; the camera is
         // detected and connected again automatically.
         if !connected {
@@ -2825,6 +3417,49 @@ final class MonitorModel: ObservableObject {
         return (pixels, w, h)
     }
 
+    /// Full RGB sensor demosaic via Apple's Core Image RAW engine (CIRAWFilter, iOS 15+).
+    /// Deliberately NOT ImageIO thumbnail decoding: a NEF contains a camera-generated JPEG that
+    /// is not the RAW data we were asked to develop. Returns nil when the system has no RAW
+    /// decoder for this camera/compression or when the decoded result is blank / malformed.
+    /// Native filter with draft off and scale 1; no third-party RAW library is bundled.
+    static func decodeRawNef(_ url: URL) -> CGImage? {
+        guard let raw = CIRAWFilter(imageURL: url) else { return nil }
+        raw.isDraftModeEnabled = false
+        raw.scaleFactor = 1
+        guard let image = raw.outputImage, image.extent.width > 0, image.extent.height > 0 else { return nil }
+        let nativeW = Int(raw.nativeSize.width.rounded()), nativeH = Int(raw.nativeSize.height.rounded())
+        guard nativeW >= 640, nativeH >= 640, nativeW <= 20000, nativeH <= 20000,
+              nativeW * nativeH <= 200_000_000 else { return nil }
+        let extent = image.extent.integral
+        guard extent.width >= CGFloat(nativeW) * 0.99, extent.height >= CGFloat(nativeH) * 0.99 else { return nil }
+        let ctx = CIContext(options: [.cacheIntermediates: false])
+        guard let cg = ctx.createCGImage(image, from: extent, format: .RGBA8,
+                                          colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!) else { return nil }
+        // An unsupported/corrupt RAW can still return an extent with all-zero pixels. Never send
+        // a black frame to Photos as a completed RAW export.
+        guard !isBlank(cg) else { return nil }
+        return cg
+    }
+
+    /// Check a subsampling of pixels for at least two nonzero channels; low-cost validation for
+    /// real decoded photos while rejecting zero-filled / broken system RAW results.
+    static func isBlank(_ image: CGImage) -> Bool {
+        let w = image.width, h = image.height
+        guard w > 0, h > 0 else { return true }
+        guard let ctx = CGContext(data: nil, width: 96, height: 96, bitsPerComponent: 8, bytesPerRow: 96 * 4,
+                                  space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return true }
+        ctx.interpolationQuality = .low
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: 96, height: 96))
+        guard let data = ctx.data else { return true }
+        let px = data.bindMemory(to: UInt8.self, capacity: 96 * 96 * 4)
+        var lit = 0
+        for i in stride(from: 0, to: 96 * 96 * 4, by: 4) {
+            if px[i] > 3 || px[i + 1] > 3 || px[i + 2] > 3 { lit += 1; if lit >= 24 { return false } }
+        }
+        return true
+    }
+
     static func image(fromRGBA pixels: [UInt8], width: Int, height: Int) -> CGImage? {
         var px = pixels
         guard let ctx = CGContext(data: &px, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
@@ -2833,10 +3468,12 @@ final class MonitorModel: ObservableObject {
         return ctx.makeImage()
     }
 
-    static func jpegData(_ image: CGImage, quality: CGFloat) -> Data? {
+    static func jpegData(_ image: CGImage, quality: CGFloat, properties: [CFString: Any] = [:]) -> Data? {
         let data = NSMutableData()
         guard let dst = CGImageDestinationCreateWithData(data, "public.jpeg" as CFString, 1, nil) else { return nil }
-        CGImageDestinationAddImage(dst, image, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
+        var opts: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
+        for (k, v) in properties { opts[k] = v }
+        CGImageDestinationAddImage(dst, image, opts as CFDictionary)
         return CGImageDestinationFinalize(dst) ? data as Data : nil
     }
 
@@ -2846,6 +3483,15 @@ final class MonitorModel: ObservableObject {
     }
 
     /// Writes into the Photos library (requires NSPhotoLibraryAddUsageDescription). Album name "Z30 监看".
+    /// Blocking form used on the worker only (PhotoKit participates on its own queue).
+    static func saveMediaToPhotosData(_ data: Data, name: String) -> Bool {
+        guard let url = tempFile(name: name) else { return false }
+        do { try data.write(to: url) } catch { return false }
+        let ok = saveMediaToPhotos(url, isVideo: false)
+        try? FileManager.default.removeItem(at: url)
+        return ok
+    }
+
     static func saveToPhotos(_ data: Data, name: String, completion: @escaping (Bool) -> Void) {
         guard let url = tempFile(name: name) else { completion(false); return }
         do { try data.write(to: url) } catch { completion(false); return }
@@ -2899,6 +3545,163 @@ final class MonitorModel: ObservableObject {
     /// the settings list stays a plain closure.
     static func openProjectHomepage() {
         UIApplication.shared.open(projectHomepage)
+    }
+
+    /// GCSV gyroscope takes in Documents/陀螺仪记录, newest first.
+#if DEBUG
+    /// Debug-only UI fixture: representative descriptor data without a camera. It does not
+    /// send PTP and is compiled out of Release builds.
+    func debugSeedFocusFlash() {
+        flashSupported = true
+        flashChoices = [0x0002, 0x0004, 0x8010, 0x8011, 0x8012, 0x8013].map { NikonCamera.FlashChoice(raw: $0, label: NikonCamera.flashModeLabel($0)) }
+        flashRaw = 0x8010; flashOn = true; flashStatus = "机身可调"; flashBusy = false
+        focusModeOptions = ["AF-A", "AF-C", "AF-S", "MF"]; focusModeCurrent = "AF-A"
+        focusAreaOptions = ["单点", "宽区域 S", "宽区域 L", "宽区域 C1", "宽区域 C2", "自动区域"]
+        focusAreaCurrent = "宽区域 C1"; focusControlEditable = true; focusControlStatus = "机身可调"; focusControlBusy = false
+        readings[.focus] = "AF-A"; readings[.afArea] = "宽区域 C1"
+    }
+
+    /// DEBUG-only screenshot fixture for the mic controls popup. These are sample labels
+    /// (not hardware readings); exact labels in a real camera come from its descriptors.
+    func debugSeedMicControls() {
+        micControls = [
+            .init(control: .sensitivity, label: MicrophoneControl.sensitivity.title, current: 0xFF,
+                  choices: [.init(raw: 0xFF, label: "自动"), .init(raw: 5, label: "5"), .init(raw: 10, label: "10"), .init(raw: 20, label: "20")]),
+            .init(control: .inputLevel, label: MicrophoneControl.inputLevel.title, current: 10,
+                  choices: [.init(raw: 0, label: "0"), .init(raw: 5, label: "5"), .init(raw: 10, label: "10"), .init(raw: 15, label: "15"), .init(raw: 20, label: "20")]),
+            .init(control: .cameraMicrophone, label: MicrophoneControl.cameraMicrophone.title, current: 2,
+                  choices: [.init(raw: 0, label: "自动"), .init(raw: 1, label: "高"), .init(raw: 2, label: "中"), .init(raw: 3, label: "低"), .init(raw: 4, label: "关闭")]),
+            .init(control: .windNoise, label: MicrophoneControl.windNoise.title, current: 0,
+                  choices: [.init(raw: 0, label: "关闭"), .init(raw: 1, label: "开启")])
+        ]
+        micControlBusy = false
+        micControlNotice = ""
+    }
+
+    #if DEBUG
+    /// Test seam for the real post-download pipeline: a NEF file from disk (selected by an
+    /// explicit DEBUG launch flag) is decoded by the same Core Image path, graded through the
+    /// same Metal kernel and JPEG encoded, writing the result and a machine-readable report to
+    /// /tmp. Used to validate a real camera sample in the simulator; no release code invokes it.
+    func debugRawExportFixture(path: String) {
+        guard photoExportStage.active == false else { return }
+        photoSavedDismissToken &+= 1
+        photoExportStage = .applyingLut
+        worker.async { [weak self] in
+            var report: String
+            do {
+                guard let raw = MonitorModel.decodeRawNef(URL(fileURLWithPath: path)) else {
+                    throw PhotoCaptureError.rawDecodeFailed
+                }
+                let name = "nlog-to-rec709.cube"
+                let base = (name as NSString).deletingPathExtension
+                guard let lutURL = Bundle.main.url(forResource: base, withExtension: "cube"),
+                      let lut = try? CubeLut.read(String(contentsOf: lutURL, encoding: .utf8)) else {
+                    throw PhotoCaptureError.lutFailed
+                }
+                guard let graded = MonitorRenderer.render(cgImage: raw, lut: lut, strength: 1) else {
+                    throw PhotoCaptureError.lutFailed
+                }
+                // Same EXIF/JPEG encoding path as the real photo export, before writing the
+                // validation artifact. Ensures the fixture validates metadata, not only pixels.
+                let props = PhotoExif.exportProperties(from: PhotoExif.read(source: URL(fileURLWithPath: path)),
+                                                         appVersion: MonitorModel.appVersionString)
+                guard let jpg = MonitorModel.jpegData(graded, quality: 0.95, properties: props),
+                      PhotoExif.verify(jpg) else { throw PhotoCaptureError.exportFailed }
+                try jpg.write(to: URL(fileURLWithPath: "/tmp/z30_raw_export_fixture.jpg"), options: .atomic)
+                report = "PASS raw=\(raw.width)x\(raw.height) graded=\(graded.width)x\(graded.height) jpeg=\(jpg.count) exif=verified"
+                let saveToLibrary = ProcessInfo.processInfo.arguments.contains("-debugSaveRawExport")
+                if saveToLibrary {
+                    let saved = MonitorModel.saveMediaToPhotosData(jpg, name: PhotoExportPolicy.exportName(rawName: (path as NSString).lastPathComponent))
+                    report += " photos=\(saved ? "saved" : "FAILED")"
+                }
+
+                DispatchQueue.main.async { self?.announcePhotoSaved(); self?.log.add("DEBUG fixture: " + report) }
+            } catch {
+                report = "FAIL \(error)"
+                DispatchQueue.main.async { self?.photoExportStage = .failed("测试失败"); self?.log.add("DEBUG fixture: " + report) }
+            }
+            try? report.write(to: URL(fileURLWithPath: "/tmp/z30_raw_export_result.txt"), atomically: true, encoding: .utf8)
+        }
+    }
+    #endif
+
+    /// Debug-only visual fixture for the full-screen media viewer. Never used in Release.
+    func debugSeedMediaPreview() {
+        guard mediaPreview == nil, let img = loadStandbyImage() else { return }
+        func makeInfo(_ handle: UInt32, _ name: String) -> Ptp.ObjectInfo? {
+            func str(_ s: String) -> [UInt8] {
+                let u = Array(s.utf16)
+                var b: [UInt8] = [UInt8(truncatingIfNeeded: u.count + 1)]
+                for c in u { b.append(UInt8(truncatingIfNeeded: c)); b.append(UInt8(truncatingIfNeeded: c >> 8)) }
+                b += [0, 0]
+                return b
+            }
+            var data = Ptp.ints([0x0001_0001])
+            data += Ptp.shorts([0x3801, 0])
+            data += Ptp.ints([1000])
+            data += [UInt8](repeating: 0, count: 40)
+            data += str(name)
+            data += str("20261218T000000")
+            data += [0, 0]
+            return try? Ptp.ObjectInfo(handle: handle, data)
+        }
+        mediaItems = [makeInfo(101, "Z30_0001.JPG"), makeInfo(102, "Z30_0002.NEF"),
+                      makeInfo(103, "Z30_0003.JPG")].compactMap { $0 }
+        mediaThumbnails = Dictionary(uniqueKeysWithValues: mediaItems.map { ($0.handle, img) })
+        if let info = mediaItems.first {
+            mediaPreview = MediaPreview(info: info, image: img, loading: false,
+                                        message: "左右滑动切换照片", shareData: nil, shareFilename: nil)
+        }
+    }
+
+    /// Debug-only multi-slot/grid fixture for screenshots (not compiled in Release).
+    func debugSeedMediaLibrary(slots: Int = 2) {
+        guard mediaStorages.isEmpty, let img = loadStandbyImage() else { return }
+        func str(_ s: String) -> [UInt8] {
+            let u = Array(s.utf16)
+            var b: [UInt8] = [UInt8(truncatingIfNeeded: u.count + 1)]
+            for c in u { b.append(UInt8(truncatingIfNeeded: c)); b.append(UInt8(truncatingIfNeeded: c >> 8)) }
+            b += [0, 0]
+            return b
+        }
+        func obj(_ h: UInt32, _ name: String) -> Ptp.ObjectInfo {
+            var d = Ptp.ints([0x0001_0001]) + Ptp.shorts([0x3801, 0]) + Ptp.ints([2048]) + [UInt8](repeating: 0, count: 40)
+            d += str(name) + str("20261218T000000") + [0, 0]
+            return try! Ptp.ObjectInfo(handle: h, d)
+        }
+        var cards: [NikonCamera.StorageSlot] = []
+        for i in 0..<max(1, slots) {
+            let cap = Int64(256 - i * 64)
+            let empty = Int64(84 - i * 30)
+            let info = NikonCamera.StorageInfo(totalBytes: cap * 1_073_741_824,
+                                               freeBytes: empty * 1_073_741_824,
+                                               freeImages: 964 - i * 120,
+                                               label: "NIKON Z \(cap)GB")
+            cards.append(NikonCamera.StorageSlot(id: UInt32(0x10 + i), info: info))
+        }
+        mediaStorages = cards; mediaStorageId = cards.first?.id
+        mediaNotice = ""
+        var list: [Ptp.ObjectInfo] = []
+        for i in 0..<8 {
+            let name = String(format: "Z30_%04d.%@", i + 1, i == 1 ? "NEF" : "JPG")
+            list.append(obj(UInt32(200 + i), name))
+        }
+        mediaItems = list
+        mediaThumbnails = Dictionary(uniqueKeysWithValues: mediaItems.map { ($0.handle, img) })
+    }
+#endif
+
+
+    static func gyroLogFiles() -> [URL] {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let dir = docs.appendingPathComponent("陀螺仪记录", isDirectory: true)
+        let urls = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+        return urls.filter { $0.pathExtension == "gcsv" }.sorted { a, b in
+            let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            return da > db
+        }
     }
 }
 

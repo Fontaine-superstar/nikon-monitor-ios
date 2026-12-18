@@ -1,3 +1,4 @@
+import CoreImage
 import Foundation
 import CoreGraphics
 import Metal
@@ -40,9 +41,11 @@ public final class ScopeAnalyzer {
         public var hasHistogram = false
         public var hasRGBHistogram = false
         public var hasWaveform = false
-        /// Small tile waveform picture, RGBA opaque on black: draw with `.plusLighter`.
+        /// Small tile waveform picture, transparent RGBA trace: only the lit trace pixels
+        /// contribute, so no dark rectangle is laid over the glass / picture.
         public var waveformImage: CGImage?
-        /// Enlarged three-channel waveform picture, RGBA opaque on black: draw with `.plusLighter`.
+        /// Enlarged three-channel waveform picture, transparent RGBA trace (opaque colour on
+        /// covered pixels, alpha 0 everywhere else).
         public var waveformRGBImage: CGImage?
 
         public init() {}
@@ -126,10 +129,10 @@ public final class ScopeAnalyzer {
     }
 
     /// Paints count maps in `[map][row * width + column]` (row 0 is the top of the picture) into
-    /// an opaque RGB image: each map contributes its colour with coverage `1 − (1 − single)^n`,
-    /// and the contributions are added, so overlapping R/G/B samples mix towards yellow / cyan /
-    /// white. Drawn by the views with `.plusLighter`, this behaves like stacked translucent
-    /// trace points over the live picture.
+    /// a transparent-premultiplied RGBA trace image: each map contributes its colour with
+    /// coverage `1 − (1 − single)^n`, and overlapping R/G/B samples add. Untouched pixels keep
+    /// alpha 0, so the trace composites over the native glass and live picture with no black
+    /// rectangle. Views draw it normally (not with a black backing image).
     private static func coverageImage(width: Int, height: Int, maps: [[UInt16]], singles: [Double],
                                       colors: [(Int, Int, Int)], scale: Double = 1) -> CGImage? {
         let count = width * height
@@ -153,18 +156,26 @@ public final class ScopeAnalyzer {
                 if n == 0 { continue }
                 let a = table[min(n, limit - 1)]
                 let o = i * 4
-                let r = Double(out[o]) + Double(color.0) * a
-                let g = Double(out[o + 1]) + Double(color.1) * a
-                let b = Double(out[o + 2]) + Double(color.2) * a
-                out[o] = UInt8(min(255, r + 0.5)); out[o + 1] = UInt8(min(255, g + 0.5)); out[o + 2] = UInt8(min(255, b + 0.5))
-                out[o + 3] = 255
+                // Additive coverage with a transparent base. Premultiplied RGBA: the colour
+                // carries `a` in its alpha, and alpha accumulates 1 − (1 − a_old)(1 − a).
+                // Premultiplied RGBA, "over" accumulation for the coverage alpha, and the
+                // reference's additive colour (R/G/B accumulate so their overlap mixes toward
+                // cyan / yellow / white). Each channel is clamped to the final alpha because
+                // valid premultiplied RGBA requires component ≤ alpha.
+                let oldA = Double(out[o + 3]) / 255
+                let newA = oldA + a - oldA * a
+                let alphaByte = min(255, newA * 255 + 0.5)
+                out[o] = UInt8(min(Double(alphaByte), Double(out[o]) + Double(color.0) * a + 0.5))
+                out[o + 1] = UInt8(min(Double(alphaByte), Double(out[o + 1]) + Double(color.1) * a + 0.5))
+                out[o + 2] = UInt8(min(Double(alphaByte), Double(out[o + 2]) + Double(color.2) * a + 0.5))
+                out[o + 3] = UInt8(alphaByte)
             }
         }
         guard let space = CGColorSpace(name: CGColorSpace.sRGB),
               let provider = CGDataProvider(data: Data(out) as CFData),
               let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
                                   bytesPerRow: width * 4, space: space,
-                                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+                                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
                                   provider: provider, decode: nil, shouldInterpolate: true,
                                   intent: .defaultIntent) else { return nil }
         return image
@@ -520,4 +531,92 @@ struct Uniforms {
     var peakingColor: SIMD3<Float>
     var domainMin: SIMD3<Float>
     var domainMax: SIMD3<Float>
+}
+
+/// Full-resolution photo grading. It uses the SAME compute kernel and padded 3-D atlas as the
+/// live preview, with one crucial difference: the output texture is the decoded photo's exact
+/// size (no screen/letterbox scaling), and all optional overlays stay off. A preview screenshot
+/// must never masquerade as the processed RAW; only decoded sensor pixels enter this function.
+extension MonitorRenderer {
+    static func render(cgImage image: CGImage, lut: CubeLut, strength: Float) -> CGImage? {
+        guard let device = MonitorRenderer.device, let queue = device.makeCommandQueue(),
+              let bundle = Bundle.main.url(forResource: "MonitorEffects", withExtension: "metal"),
+              let source = try? String(contentsOf: bundle, encoding: .utf8),
+              let library = try? device.makeLibrary(source: source, options: nil),
+              let fn = library.makeFunction(name: "monitorEffectsKernel"),
+              let pipeline = try? device.makeComputePipelineState(function: fn)
+        else { return nil }
+        let w = image.width, h = image.height
+        guard w > 0, h > 0, w <= 20000, h <= 20000, w * h <= 200_000_000,
+              let pixels = cgImage(sRGB: image, width: w, height: h) else { return nil }
+        let frameDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: w, height: h, mipmapped: false)
+        frameDesc.usage = [.shaderRead]
+        guard let frame = device.makeTexture(descriptor: frameDesc),
+              let padded = makePhotoAtlas(device: device, lut: lut),
+              let result = device.makeTexture(descriptor: frameDesc) else { return nil }
+        pixels.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            frame.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0,
+                          withBytes: base, bytesPerRow: w * 4)
+        }
+        guard let cmd = queue.makeCommandBuffer(), let encoder = cmd.makeComputeCommandEncoder(),
+              let peak = device.makeTexture(descriptor: {
+                  let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r16Float, width: 1, height: 1, mipmapped: false)
+                  d.usage = [.shaderRead]
+                  return d
+              }()) else { return nil }
+        encoder.setComputePipelineState(pipeline)
+        encoder.setTexture(frame, index: 0)
+        encoder.setTexture(padded, index: 1)
+        encoder.setTexture(result, index: 2)
+        encoder.setTexture(peak, index: 3)
+        var u = Uniforms(size: Float(lut.size), stride: Float(lut.paddedStride),
+                         columns: Float(lut.columns), lutStrength: min(1, max(0, strength)),
+                         splitMode: 0, splitPos: 0, frameWidth: Float(w), zebra: 0, zebraDirection: 0,
+                         peaking: 0, peakingStrength: 0, falseColor: 0,
+                         peakingColor: SIMD3<Float>(1, 0.18, 0.15),
+                         domainMin: SIMD3(lut.minimum), domainMax: SIMD3(lut.maximum))
+        encoder.setBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 0)
+        let tw = max(1, pipeline.threadExecutionWidth)
+        let th = max(1, min(tw, pipeline.maxTotalThreadsPerThreadgroup / tw))
+        encoder.dispatchThreadgroups(MTLSize(width: (w + tw - 1) / tw, height: (h + th - 1) / th, depth: 1),
+                                      threadsPerThreadgroup: MTLSize(width: tw, height: th, depth: 1))
+        encoder.endEncoding()
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        guard cmd.status == .completed else { return nil }
+        var out = [UInt8](repeating: 0, count: w * h * 4)
+        result.getBytes(&out, bytesPerRow: w * 4, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+        guard let provider = CGDataProvider(data: Data(out) as CFData) else { return nil }
+        return CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32,
+                       bytesPerRow: w * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                       bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+                       provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+    }
+
+    private static func cgImage(sRGB image: CGImage, width w: Int, height h: Int) -> [UInt8]? {
+        var px = [UInt8](repeating: 0, count: w * h * 4)
+        guard let ctx = CGContext(data: &px, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                  space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        ctx.interpolationQuality = .none
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return px
+    }
+
+    private static func makePhotoAtlas(device: MTLDevice, lut: CubeLut) -> MTLTexture? {
+        let w = lut.paddedWidth, h = lut.paddedHeight
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: w, height: h, mipmapped: false)
+        desc.usage = [.shaderRead]
+        guard let tex = device.makeTexture(descriptor: desc) else { return nil }
+        let argb = lut.paddedPixels()
+        var rgba = [UInt8](repeating: 255, count: argb.count * 4)
+        for (i, p) in argb.enumerated() {
+            rgba[i * 4] = UInt8((p >> 16) & 0xFF)
+            rgba[i * 4 + 1] = UInt8((p >> 8) & 0xFF)
+            rgba[i * 4 + 2] = UInt8(p & 0xFF)
+        }
+        tex.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: rgba, bytesPerRow: w * 4)
+        return tex
+    }
 }

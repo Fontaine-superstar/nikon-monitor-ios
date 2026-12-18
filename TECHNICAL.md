@@ -19,7 +19,6 @@ Z30MonitoriOS/
 │   │   ├── LiveFrame.swift         # JPEG 切片 + 大端尼康取景头（AF 框坐标映射）
 │   │   ├── CameraReadout.swift     # 23 项机身参数中文解码
 │   │   ├── MonitorProbe.swift      # 事件驱动 + 稳态降频的读数轮询
-│   │   ├── ProtectedTransfer.swift # 保护速传状态机
 │   │   └── CubeLut.swift           # .cube 解析 + 切片填充图集 + CPU 三线性插值
 │   ├── Transport/
 │   │   └── ICPtpTransport.swift    # ImageCaptureCore ↔ PtpSession.Transport 桥接；设备发现；会话
@@ -85,7 +84,6 @@ swiftc -O -o /tmp/coretests Z30Monitor/Core/*.swift Z30MonitorTests/main.swift &
 | 非 OK 响应码从容器解析 | ImageCaptureCore 以 `NSError` 返回 | `ptpResponseCode(from:)` 尽力还原相机响应码，使 `BUSY`/`0xA004` 的容忍逻辑保持不变 |
 | AGSL `RuntimeShader` | Metal compute kernel | 运行时从 bundle 内 `.metal` 源码编译，不依赖 Xcode 的 Metal 工具链下载 |
 | `SharedPreferences` | `UserDefaults` | LUT / 斑马纹 / 帧率设置 |
-| `MediaStore` 相册目录 | `PHPhotoLibrary` | 存帧与保护速传写入系统相册 |
 
 ### 关于 `@State`
 
@@ -102,13 +100,11 @@ Xcode 27 把 SwiftUI 的 `@State` 改成了需要 `swift-plugin-server` 展开�
 
 ## 启动与待机画面
 
-应用启动后直接进入主监看界面（工具行 / 动作栏 / 读数区始终可见）：未连接、未开启监看、退出监看或保护速传期间，画面区显示内置示例照片 `monitor_standby.jpg` 并实时套用 LUT / 斑马纹 / 峰值 / 伪色 / 直方图 / 波形；画面顶部浮动连接提示条：
 
 - 未连接：显示「USB 未连接 · 显示示例画面」与「连接相机」按钮；
 - 连接中：进度指示 +「正在连接相机…」；
 - 已连接未监看：「<机型> 已连接」与「开启监看」按钮；
 - 权限被拒：「相机权限被拒绝」与「去设置」按钮；
-- 保护速传：「保护速传」状态提示；
 - 实时画面到达后自动切换为实时画面与原有信息条。
 
 「设置」的主页面「相机」分组中同样提供「连接相机」（未连接时）、「打开系统设置」和连接状态。
@@ -129,11 +125,9 @@ iOS 首次连接会弹出系统级「控制相机」授权，由 `requestControl
 
 ## 验证边界
 
-- ✅ 协议核心 65 项 wire-level 测试全部通过（含 AF 坐标映射、LUT 图集、保护速传去重、外部会话模式）。
 - ✅ iOS 目标 `xcodebuild` 模拟器 Debug 构建成功，产物含 43 个 LUT 与着色器。
 - ⚠️ **未在真机上连接 Z30 完整验证**（iPhone 16 Pro 上已复现并修复「无法连接」的会话冲突）。以下行为需实测：
   1. ImageCaptureCore 返回的 `ptpResponseData` 是完整容器还是裸参数（`ICPtpTransport` 两者都兼容，但需确认非 OK 码能否从 `NSError` 还原——若不能，`BUSY` 容忍会退化为断线重连）。
-  2. 保护速传大文件（>4 GB）走 `GetPartialObjectEx` 五参数路径。
   3. Metal 着色器在真机 GPU 上的色彩与安卓 AGSL 版本的一致性。
 
 ## 预览帧率：10 → 最高 60 fps（v1.0.4）
@@ -160,7 +154,7 @@ iOS 首次连接会弹出系统级「控制相机」授权，由 `requestControl
 
 - **顶栏**：左侧显示机身回报的当前模式（照片 / 视频，来自 `LiveViewSelector 0xD1A6` / `MovieProhibit 0xD0A4`，应用内不再提供模式切换，翻转相机上的照片/视频开关即可）；中间为录制时间码（录制中走时，否则 `00:00:00:00`）；右侧仍为 `监看工具` 与六个点 `相机设置`（闪光灯）。
 - **相机信息条**（仿参考图）：单行七列，标签在上、数值在下——`镜头`（FocalLength `0x5008`，如 `24mm`）、`格式`（照片模式显示当前照片拍摄格式／画质，如 `RAW+JPG★`；视频模式显示当前录制规格，由 `MovieRecordScreenSize 0xD0A0` 解码为 `4K 30p`／`1080 60p` 这类标签，读不到时回退视频文件格式）、`快门`、`光圈`、`ISO`、`白平衡`（机身回报色温时显示 `4920K`，否则为白平衡模式）、`色调`（优化校准）。视频模式下快门/光圈/ISO/补偿/白平衡/色调全部改用视频属性（`0xD1A8/0xD1A9/0xD1AA/0xD1AB/0xD23A/0xD237`）读取与写入；点按仍打开调参拨轮。
-- **视频模式麦克风**：当机身回报视频模式时，底栏右侧显示 `iPhone 麦克风` 电平卡（两路通道、分段 dBFS 条，刻度 -45 -30 -20 -10 -6 -3 0 3），由 `AVAudioEngine` 输入 tap 实时计算 RMS 电平（首次使用会请求麦克风权限；只测电平不录音）。此时相册按钮移到快门下方小按钮行。
+- **相机麦克风**：底栏的麦克风卡显示相机 LiveView 显示信息头携带的立体声电平（`NikonLiveMetadata.Audio`，端口 GB/GR/CL/CR 为 0…14；三字节在 Gen3 头的 824…827、v1.0 头的 388…391）。按 OpenCine `PTPLiveViewSoundIndicator.decibels` 线性映射到 −60…0 dBFS，相机的峰值保持直接用；不再请求 iPhone 麦克风权限。
 - **放大波形图 / 直方图**（长按左下角组件）：透明背景直接叠在画面上，无遮罩、无底板。直方图按参考图绘制 RGB 三通道分层填充（红上/绿中/蓝下，各带基线）、顶部 `0%–100%` 百分比刻度、黄色虚线 10% 网格与底部 `10 / 64 / 940 / 1023` 码值；波形图同样为黄色虚线网格 + IRE 水平线；右上角 × 关闭。
 
 ### v1.0.3 追加：录制计时同步 · 视频格式/色彩空间 · 白平衡色温与偏移
@@ -201,7 +195,7 @@ iOS 首次连接会弹出系统级「控制相机」授权，由 `requestControl
 - **参考规格**：PDF 两页文字 + 画板 1（2436×1125 px，812×375 pt）。像素测量结果：顶部红条 y 0–44（`VIDEO · M · 1/125 · F4 · 5000 · WB · 00:00:00:00 · N-Log · H.265`，黑色两行字）；左紫栏 x 31–81 竖排「画面 / 媒体 / 设置」；右紫栏 x 712–775 `对焦辅助 / 斑马纹 / 伪色 / ●REC / 画幅 / 防抖 / 曝光 / 监看`；底部青块 121×55：左上波形图、右上直方图、左下（监看）、中下视频格式 `4K - - -`、右下「监看」。
 - **液态玻璃**：`MonitorGlass`（黑底 + 青 `#00FFF6` / 红 `#FF0000`，开启「降低透明度」时自动提高不透明度）；红条、青色示波/格式块、紫灰侧栏均为玻璃面。
 - **安全边界**：根 `GeometryReader` 自动避开刘海 / 灵动岛（左右）与底部 Home 指示条；顶栏 / 底部块 / 两侧栏分别按 `safeAreaInsets` 再留 6–8 pt；只有玻璃底色 `ignoresSafeArea` 延伸到屏幕边缘。
-- **新增文件**：`UI/LandscapeSpec.swift`（`MonitorGlass / MonitorPage / TopBarCell / RailTab / AssistRow / AssistPanel / GlassSegment`）、`UI/LandscapeMonitorView.swift`（画面页：顶栏、底部示波/格式块、右侧工具栏、各辅助面板、`CompositionOverlay` 画幅/水平仪/十字线/中心点）、`UI/LandscapeMediaView.swift`（媒体页：`GetThumb` 缩略图网格 + 预览）、`UI/MotionLevelFeed.swift`（CoreMotion 水平仪）。
+- **新增文件**：`UI/LandscapeSpec.swift`（`MonitorGlass / MonitorPage / TopBarCell / RailTab / AssistRow / AssistPanel / GlassSegment`）、`UI/LandscapeMonitorView.swift`（画面页：顶栏、底部示波/格式块、右侧工具栏、各辅助面板、`CompositionOverlay` 画幅/水平仪/十字线/中心点）、`UI/LandscapeMediaView.swift`（媒体页：`GetThumb` 缩略图网格 + 预览）；v1.0.6 起水平仪改为相机 LiveView 头数据（OpenCine `PTPLevelAngles` 的移植，`Core/NikonLiveMetadata.swift`）。
 - **渲染扩展**：`MonitorRenderer.Effects` + Metal 着色器新增 `zebraDirection`（↗ / ↘）、`peakingColor`（黑/白/红/绿/蓝）、`peakingStrength`（强度阈值）。
 - **模型新增**：`PeakingColor / ZebraDirection / AspectGuide` 枚举，`peakingColor / peakingStrength / zebraDirection / levelEnabled / crosshair / centerDot / aspectGuide`，媒体库状态与 `refreshMediaLibrary / loadMediaPreview / decodeImage / byteText`；`NikonCamera.objectThumbnail`（`GetThumb 0x100A`）。
 - **验证**：模拟器 Debug 与 Release 构建通过，核心单测 76 项通过；`build/Nikon monitor 1.0.3.ipa`（7.4 MB）。真机待确认：刘海机型的左右安全区留白、水平仪在左右横屏下的方向、玻璃不透明度观感、媒体页缩略图读取对监看帧率的影响。
@@ -228,7 +222,7 @@ iOS 首次连接会弹出系统级「控制相机」授权，由 `requestControl
 - **快门键**：右栏 50% 位置的圆形键改为纯白色圆（中间文字删除）；录像时白色圆内显示红色圆角正方形（停止）；禁用时半透明。
 - **顶栏**：红色背景替换为 `LiquidGlassBackground`（浅色 `ultraThinMaterial` 磨砂 + 25% 灰色 `Color(white:0.5).opacity(0.25)` + 顶部高光渐变 + 渐变描边 + 阴影），黑色文字保持可读。
 - **视频/照片格式**：块不再可点击（移除 `onTapGesture` 与 `.format` 面板），仅展示规格，按 `/n` 换行：视频 4 行、照片 2 行。
-- **麦克风信息**：机身不通过 PTP 暴露麦克风电平，改为始终读取 iPhone 麦克风（`MicrophoneMeter` 在画面页且 App 活跃时即启动，不再限制视频模式），块内显示双声道条 + dB 数值，无权限时显示状态文字。
+- **麦克风信息（v1.0.6 更新）**：旧版读取 iPhone 麦克风的 `MicrophoneMeter` 已删除；现为相机 LiveView 显示头中的立体声电平。相机不报告时显示“相机未报告音频”。
 - **存储卡信息**：根因是 `NikonCamera.storageInfo()` 先用 ImageCaptureCore 声明的 operation 列表做 `supports(0x1004/0x1005)` 门控，列表缺这两项时直接返回 nil 且被模型永久标记 unsupported → 始终占位符。现改为直接调用 `GetStorageIDs 0x1004` / `GetStorageInfo 0x1005`，失败不再永久禁用，每 6 秒重试并写诊断日志「存储卡: 剩余 x / 总 y」「存储卡: 机身未返回有效容量」。
 - **波形图 / 直方图**：默认两者都开启；`cycleScope` 只打开被点的那一个、不再关闭另一个；点已开启的块仍放大。
 - **底块整体下移**：根布局已在安全区内，`chrome` 又加了 `insets.bottom` 导致底块比安全边界高约 21pt 两倍留白；改为仅 4pt 视觉内边距，五块整体下移至 Home 指示条上方。

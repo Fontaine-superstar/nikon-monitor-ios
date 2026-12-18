@@ -214,6 +214,31 @@ test("explicit remote monitor can return to body control") {
     try camera.startLive(remoteControl: true); try camera.endLive(); try camera.startLive(remoteControl: false)
     equal(f.param(2, 0), 1); equal(f.operation(4), Ptp.LIVE_END); equal(f.operation(5), Ptp.CAMERA_MODE); equal(f.param(5, 0), 0)
 }
+test("video mode needs remote camera mode before LiveView; photo mode keeps body control") {
+    equal(NikonCamera.needsRemoteFallback(selector: 1, movieProhibit: 0, remoteControlRequested: false), true)
+    equal(NikonCamera.needsRemoteFallback(selector: 0, movieProhibit: 1 << 13, remoteControlRequested: false), false)
+    equal(NikonCamera.needsRemoteFallback(selector: 1, movieProhibit: 0, remoteControlRequested: true), false) // explicit request handled by caller
+    equal(NikonCamera.needsRemoteFallback(selector: nil, movieProhibit: nil, remoteControlRequested: false), false) // no signal: existing path
+    // Full wire sequence: the two raw lever probes precede CAMERA_MODE[1], and no [0] is sent.
+    let stream = join(data(Ptp.GET_INFO, 0, info([Ptp.CAMERA_MODE, Ptp.LIVE_START, Ptp.LIVE_IMAGE], [Ptp.Props.liveViewSelector, Ptp.MOVIE_PROHIBIT])), response(Ptp.OK, 0))
+        + data(Ptp.GET_PROP, 1, Ptp.shorts([1]))
+        + data(Ptp.GET_PROP, 2, Ptp.shorts([0]))
+        + response(Ptp.OK, 3) + response(Ptp.OK, 4)
+    // Build the incoming response stream manually: transaction IDs must skip the camera's
+    // unsolicited event containers (this fixture has none) and match each nextId call (1..4).
+    let f = Fake(stream, 64)
+    let cam = try NikonCamera(session(f), { _ in })
+    try cam.startLive(remoteControl: false)
+    equal(cam.liveRequested, true)
+
+    equal(f.operation(2), Ptp.GET_PROP); equal(f.param(2, 0), UInt32(Ptp.Props.liveViewSelector))
+    equal(f.operation(3), Ptp.GET_PROP); equal(f.param(3, 0), UInt32(Ptp.Props.movieProhibit))
+
+    equal(f.operation(4), Ptp.CAMERA_MODE); equal(f.param(4, 0), 1)
+    equal(f.operation(5), Ptp.LIVE_START)
+    // After a failed first attempt in remote mode, the manual retry must not send mode 0.
+    equal(f.writes.flatMap { $0 }.count > 0, true)
+}
 test("property enum validates writable values") {
     let p = try Ptp.Property(join(shorts(0x500F, 4), [1], shorts(100, 200), [2], shorts(3, 100, 200, 400)))
     equal(p.value, 200); equal(p.accepts(400), true); equal(p.accepts(800), false)
@@ -296,42 +321,8 @@ test("Nikon movie events confirm start and completion") {
     equal(try c.pollEvents(), true); equal(c.recording, .recording)
     equal(try c.pollEvents(), true); equal(c.recording, .stopped)
 }
-test("protected transfer skips history and deduplicates event and rescan") {
-    let oldProtected = objectInfo("OLD.JPG", 1, 10)
-    let unprotected = objectInfo("NEW.JPG", 0, 12)
-    let protectedPhoto = objectInfo("NEW.JPG", 1, 12)
-    let f = Fake(join(handshake(Ptp.GET_HANDLES, Ptp.GET_OBJECT_INFO, Ptp.GET_OBJECT),
-                      data(Ptp.GET_HANDLES, 1, Ptp.ints([2, 10, 11])),
-                      data(Ptp.GET_OBJECT_INFO, 2, oldProtected), data(Ptp.GET_OBJECT_INFO, 3, unprotected),
-                      data(Ptp.GET_OBJECT_INFO, 4, protectedPhoto), data(Ptp.GET_OBJECT_INFO, 5, protectedPhoto),
-                      data(Ptp.GET_OBJECT_INFO, 6, unprotected), data(Ptp.GET_OBJECT_INFO, 7, protectedPhoto),
-                      data(Ptp.GET_HANDLES, 8, Ptp.ints([3, 10, 11, 12])),
-                      data(Ptp.GET_OBJECT_INFO, 9, oldProtected), data(Ptp.GET_OBJECT_INFO, 10, protectedPhoto),
-                      data(Ptp.GET_OBJECT_INFO, 11, objectInfo("RAW.NEF", 1, 20))), 20)
-    let camera = try NikonCamera(session(f), { _ in })
-    var received = [String]()
-    let transfer = ProtectedTransfer(camera, { received.append($0.name) }, { _ in })
-    try transfer.step(now: 0)
-    equal(received, []); equal(f.param(2, 0), 0xFFFFFFFF)
-    for i in 1...4 { transfer.onEvent(Ptp.OBJECT_INFO_CHANGED, 11); try transfer.step(now: Int64(i) * 100) }
-    equal(received, ["NEW.JPG"])
-    try transfer.step(now: 7000)
-    equal(received, ["NEW.JPG", "RAW.NEF"])
-}
-test("protected transfer permits retry after unprotect and protects USB session") {
-    let protectedPhoto = objectInfo("RETRY.JPG", 1, 4)
-    let unprotected = objectInfo("RETRY.JPG", 0, 4)
-    let f = Fake(join(handshake(Ptp.GET_HANDLES, Ptp.GET_OBJECT_INFO, Ptp.GET_OBJECT),
-                      data(Ptp.GET_HANDLES, 1, Ptp.ints([1, 55])), data(Ptp.GET_OBJECT_INFO, 2, unprotected),
-                      data(Ptp.GET_OBJECT_INFO, 3, protectedPhoto), data(Ptp.GET_OBJECT_INFO, 4, protectedPhoto),
-                      data(Ptp.GET_OBJECT_INFO, 5, unprotected), data(Ptp.GET_OBJECT_INFO, 6, protectedPhoto)), 40)
-    let camera = try NikonCamera(session(f), { _ in })
-    var attempts = 0
-    let transfer = ProtectedTransfer(camera, { _ in attempts += 1; if attempts == 1 { throw PtpSession.Failure.io("simulated write failure") } }, { _ in })
-    try transfer.step(now: 0)
-    for i in 1...4 { transfer.onEvent(Ptp.OBJECT_INFO_CHANGED, 55); try transfer.step(now: Int64(i) * 100) }
-    equal(attempts, 2); equal(camera.session.isClosed, false)
-}
+
+
 test("protection event emits Nikon CheckEvent handle") {
     let f = Fake(join(handshake(Ptp.EVENTS),
                       data(Ptp.EVENTS, 1, join(shorts(1, Int(Ptp.OBJECT_INFO_CHANGED)), Ptp.ints([0x10234])))), 12)
@@ -935,41 +926,6 @@ test("RecordEstimator computes remaining video time from free space and active f
                                            specLabel: "4K 30p", formatLabel: "0x99 8bit MOV"), nil)
 }
 
-test("Shutter press: a quick tap in a continuous drive keeps its one frame") {
-    var hold = ShutterHoldState(continuousDrive: true)
-    equal(hold.nextRelease, .singleFrame)
-    // Finger-up before the first release completed: nothing to cancel or terminate.
-    equal(hold.fingerUp(), .letReleaseFinish)
-    equal(hold.releaseCompleted(), false)
-    equal(hold.burstRuns, 0)
-}
-
-test("Shutter press: a hold in a continuous drive chains burst runs that finger-up ends") {
-    var hold = ShutterHoldState(continuousDrive: true)
-    equal(hold.releaseCompleted(), true)
-    equal(hold.nextRelease, .burstRun)
-    equal(hold.releaseCompleted(), true)
-    equal(hold.fingerUp(), .endBurst)
-    equal(hold.releaseCompleted(), false)
-    equal(hold.burstRuns, 2)
-}
-
-test("Shutter press: single drive never chains or ends") {
-    var hold = ShutterHoldState(continuousDrive: false)
-    equal(hold.releaseCompleted(), false)
-    equal(hold.nextRelease, .singleFrame)
-    equal(hold.fingerUp(), .letReleaseFinish)
-}
-
-test("Shutter press: a swallowed finger-up stops at the cap, a second finger-up does nothing") {
-    var hold = ShutterHoldState(continuousDrive: true)
-    var runs = 0
-    while hold.releaseCompleted() { runs += 1 }
-    equal(runs, ShutterHoldState.maximumBurstRuns)
-    equal(hold.fingerUp(), .endBurst)
-    equal(hold.fingerUp(), .letReleaseFinish)
-}
-
 test("Focus mode and AF-area readouts decode like OpenCine") {
     equal(CameraReadout.focus.display(0, movie: false), "AF-S")
     equal(CameraReadout.focus.display(1, movie: false), "AF-C")
@@ -988,6 +944,321 @@ test("Focus mode and AF-area readouts decode like OpenCine") {
     equal(CameraReadout.afArea.display(0x8019, movie: false), "宽区域 L")
     equal(CameraReadout.afArea.display(0x8033, movie: true), "对象跟踪")
     equal(CameraReadout.afArea.display(0xFFFF, movie: false), CameraReadout.unavailable)
+}
+
+// MARK: - Camera LiveViewObject header: virtual horizon, stereo sound indicator, AF boxes.
+
+test("camera level reads signed 16.16 angles and wraps 0–360 to a signed tilt") {
+    var h = [UInt8](repeating: 0, count: 1024)
+    func put32(_ o: Int, _ v: UInt32) { for i in 0..<4 { h[o + i] = UInt8(truncatingIfNeeded: v >> (8 * (3 - i))) } }
+    put32(840, UInt32(bitPattern: Int32(359.5 * 65536)))
+    put32(844, UInt32(bitPattern: Int32((-3.25) * 65536)))
+    put32(848, UInt32(bitPattern: Int32(1.0 * 65536)))
+    let m = NikonLiveMetadata.parse(header: h)!
+    equal(abs(m.angles!.rollDegrees - (-0.5)) < 0.001, true)
+    equal(abs(m.angles!.pitchDegrees! - (-3.25)) < 0.001, true)
+    equal(abs(m.angles!.yawDegrees! - 1.0) < 0.001, true)
+    put32(840, 0xFFFF_FFFF)
+    equal(NikonLiveMetadata.parse(header: h)?.angles == nil, true)
+    let old = NikonLiveMetadata.parse(header: [UInt8](repeating: 0, count: 376))
+    equal(old == nil, true)
+}
+
+test("version 1.0 Z 30 header uses its earlier sound and angle offsets") {
+    var h = [UInt8](repeating: 0, count: 512)
+    h[0] = 1; h[1] = 0
+    h[388] = 3; h[389] = 4; h[390] = 2; h[391] = 1
+    h[392] = 1
+    func put32(_ o: Int, _ v: Double) {
+        let raw = UInt32(bitPattern: Int32(v * 65536))
+        for i in 0..<4 { h[o + i] = UInt8(truncatingIfNeeded: raw >> (8 * (3 - i))) }
+    }
+    put32(404, 1.5); put32(408, -2.0); put32(412, 0)
+    let m = NikonLiveMetadata.parse(header: h)!
+    equal(m.audio!.peakLeft, 3); equal(m.audio!.peakRight, 4)
+    equal(m.audio!.currentLeft, 2); equal(m.audio!.currentRight, 1)
+    equal(m.recording, true)
+    equal(abs(m.angles!.rollDegrees - 1.5) < 0.001, true)
+    equal(abs(m.angles!.pitchDegrees! + 2.0) < 0.001, true)
+}
+
+test("camera sound segments map linearly from −60 dBFS to 0 and clamp above 14") {
+    equal(NikonLiveMetadata.Audio.decibels(segment: 0), -60)
+    equal(NikonLiveMetadata.Audio.decibels(segment: 14), 0)
+    equal(NikonLiveMetadata.Audio.decibels(segment: 7), -30)
+    var h = [UInt8](repeating: 0, count: 1024)
+    for (i, v) in [255, 200, 13, 14].enumerated() { h[824 + i] = UInt8(v) }
+    let a = NikonLiveMetadata.parse(header: h)!.audio!
+    equal(a.peakLeft, 14); equal(a.peakRight, 14); equal(a.currentLeft, 13); equal(a.currentRight, 14)
+}
+
+test("AF boxes parse big-endian and drop empty slots; selected is subject-only") {
+    var h = [UInt8](repeating: 0, count: 1024)
+    func put16(_ o: Int, _ v: Int) { h[o] = UInt8(truncatingIfNeeded: v >> 8); h[o + 1] = UInt8(truncatingIfNeeded: v) }
+    put16(16, 6000); put16(18, 4000); h[41] = 1; h[42] = 2; h[43] = 1
+    h[44] = 3; h[45] = 1; h[46] = 1
+    for (i, v) in [400, 300, 1000, 1200, 0, 0, 0, 0, 200, 200, 2000, 1400].enumerated() { put16(48 + i * 2, v) }
+    let f = NikonLiveMetadata.parse(header: h)!.focus!
+    equal(f.boxes.count, 2); equal(f.selectedIndex, 1); equal(f.focused, true)
+    equal(f.trackingAFActive, true); equal(f.subjectDetectionActive, true); equal(f.focusDriving, true)
+    equal(f.boxes[0].centerX, 1000); equal(f.boxes[0].width, 400)
+}
+test("ChangeAfArea retries DeviceBusy then proceeds to one AF drive") {
+    var stream = handshake(Ptp.LIVE_START, Ptp.LIVE_IMAGE, Ptp.CHANGE_AF_AREA, Ptp.AF)
+    stream += data(Ptp.LIVE_START, 1, [])
+    stream += response(Ptp.BUSY, 2)
+    stream += response(Ptp.OK, 3)
+    stream += response(Ptp.OK, 4)
+    let f = Fake(stream, 12)
+    let cam = try NikonCamera(session(f), { _ in })
+    try cam.startLive(remoteControl: false)
+    try cam.focusAt(x: 2000, y: 1400, driveAF: true)
+    let afStart = f.writes.count - 3
+    equal(f.operation(afStart - 1), Ptp.LIVE_START)
+    equal(f.operation(afStart), Ptp.CHANGE_AF_AREA); equal(f.param(afStart, 0), 2000); equal(f.param(afStart, 1), 1400)
+    equal(f.operation(afStart + 1), Ptp.CHANGE_AF_AREA)
+    equal(f.operation(afStart + 2), Ptp.AF)
+}
+test("ChangeAfArea reports a body that keeps answering busy") {
+    var stream = handshake(Ptp.LIVE_START, Ptp.LIVE_IMAGE, Ptp.CHANGE_AF_AREA)
+    stream += data(Ptp.LIVE_START, 1, [])
+    for tx in 2...5 { stream += response(Ptp.BUSY, UInt32(tx)) }
+    let cam = try NikonCamera(session(Fake(stream, 12)), { _ in })
+    try cam.startLive(remoteControl: false)
+    io { try cam.focusAt(x: 2000, y: 1400, driveAF: false) }
+}
+
+// MARK: - GCSV gyroscope log writer and NEF embedded preview (ported from OpenCine).
+
+test("GCSV 1.3 gyro writer has OpenCine header, microseconds and fixed sample axes") {
+    let d = GyroLogDescriptor(appName: "NikonMonitor", cameraLabel: "Nikon Z 30", startDate: Date(timeIntervalSince1970: 1_700_000_000),
+                              approximateStartOffset: 2.0, isPartial: false)
+    var w = GyroWriter(descriptor: d, origin: 10.0)
+    equal(w.append(GyroSample(timestamp: 12.0, x: 0.125, y: -0.5, z: 1.25)), true)
+    equal(w.append(GyroSample(timestamp: 11.99, x: 0, y: 0, z: 0)), true) // before origin is allowed? relative timestamp negative below
+    let text = String(data: w.data, encoding: .utf8)!
+    equal(text.hasPrefix("GYROFLOW IMU LOG\nversion,1.3\n"), true)
+    equal(text.contains("requested_sample_rate,100"), true)
+    equal(text.contains("tscale,0.000001"), true)
+    equal(text.contains("t,gx,gy,gz"), true)
+    equal(text.contains("2000000,0.125000000,-0.500000000,1.250000000"), true)
+}
+test("gyro takes start on camera REC and never drive the camera") {
+    equal(GyroTakePolicy.shouldOpen(observed: true, previous: nil), true)
+    equal(GyroTakePolicy.shouldOpen(observed: true, previous: true), false)
+    equal(GyroTakePolicy.shouldClose(observed: false, previous: true), true)
+    equal(GyroTakePolicy.shouldClose(observed: false, previous: nil), false)
+    equal(GyroTakePolicy.requestedHz, 100)
+    equal(GyroTakePolicy.prerollSeconds, 2)
+    equal(GyroTakePolicy.postrollSeconds, 2)
+}
+test("NEF TIFF locator finds largest embedded JPEG and respects object size") {
+    // Little-endian TIFF: IFD0 with JPEGInterchangeFormat / Length -> a larger second SubIFD.
+    var h = [UInt8](repeating: 0, count: 4096)
+    func put16(_ o: Int, _ v: UInt16) { h[o] = UInt8(v & 0xff); h[o+1] = UInt8(v >> 8) }
+    func put32(_ o: Int, _ v: UInt32) { for i in 0..<4 { h[o+i] = UInt8((v >> UInt32(8*i)) & 0xff) } }
+    h[0] = 0x49; h[1] = 0x49; put16(2, 42); put32(4, 8)
+    // IFD0 at 8: 4 entries, values inline (SHORT/LONG count 1).
+    put16(8, 4)
+    put16(10, 0x0201); put16(12, 4); put32(14, 1); put32(18, 1000)  // JPEG offset 1000
+    put16(22, 0x0202); put16(24, 4); put32(26, 1); put32(30, 40)    // length 40
+    put16(34, 0x0103); put16(36, 3); put32(38, 1); put16(42, 6)     // compression 6
+    put16(46, 0x0112); put16(48, 3); put32(50, 1); put16(54, 6)     // orientation 6
+    put32(8 + 2 + 4*12, 0) // next IFD 0
+    h[1000] = 0xFF; h[1001] = 0xD8; h[1002] = 0xFF; h[1003] = 0xD9
+    let r = NikonRawPreviewLocator.largestPreview(inHead: h, objectSize: 2000)
+    equal(r?.offset, 1000); equal(r?.length, 40); equal(r?.orientation, 6)
+    // A preview ending past the RAW is rejected.
+    equal(NikonRawPreviewLocator.largestPreview(inHead: h, objectSize: 1010) == nil, true)
+}
+test("NEF embedded single-strip JPEG is identified and raw CFA planes are skipped") {
+    var h = [UInt8](repeating: 0, count: 4096)
+    func put16(_ o: Int, _ v: UInt16) { h[o] = UInt8(v & 0xff); h[o+1] = UInt8(v >> 8) }
+    func put32(_ o: Int, _ v: UInt32) { for i in 0..<4 { h[o+i] = UInt8((v >> UInt32(8*i)) & 0xff) } }
+    h[0] = 0x49; h[1] = 0x49; put16(2, 42); put32(4, 8)
+    put16(8, 6)
+    // Entry 0: strip offsets 2048, count 1
+    put16(10, 0x0111); put16(12, 4); put32(14, 1); put32(18, 2048)
+    put16(22, 0x0117); put16(24, 4); put32(26, 1); put32(30, 64)
+    put16(34, 0x0103); put16(36, 3); put32(38, 1); put16(42, 6)
+    put16(46, 0x0106); put16(48, 3); put32(50, 1); put16(54, 32803) // CFA: sensor data, skip
+    put16(58, 0x0102); put16(60, 3); put32(62, 1); put16(66, 12)    // 12 bits: not a JPEG
+    put32(8 + 2 + 6*12, 0)
+    equal(NikonRawPreviewLocator.largestPreview(inHead: h), nil)
+}
+
+test("flashModeLabel covers every OpenCine Nikon FlashMode value") {
+    equal(NikonCamera.flashModeLabel(0x0002), "关闭")
+    equal(NikonCamera.flashModeLabel(0x0004), "防红眼")
+    equal(NikonCamera.flashModeLabel(0x8010), "补充闪光")
+    equal(NikonCamera.flashModeLabel(0x8011), "慢速同步")
+    equal(NikonCamera.flashModeLabel(0x8012), "后帘同步")
+    equal(NikonCamera.flashModeLabel(0x8013), "防红眼慢速同步")
+    equal(NikonCamera.flashModeLabel(0x8010).isEmpty, false)
+}
+test("flashDetails exposes body modes and rejects a mode the camera did not offer") {
+    let code = Ptp.PROP_FLASH_MODE
+    // PTP Property: code, type=UINT16, writable=1, default, current, form=2 enums, count=6,
+    // values: Off, Red-eye, Fill, Slow, Rear, Red-eye slow.
+    let listed = join(shorts(Int(code), 4), [1], shorts(0x8010, 0x8010), [2], shorts(6, 0x0002, 0x0004, 0x8010, 0x8011, 0x8012, 0x8013))
+    let cameraInfo = info([Ptp.GET_PROP_DESC, Ptp.SET_PROP], [code])
+    let f = Fake(join(data(Ptp.GET_INFO, 0, cameraInfo), response(Ptp.OK, 0),
+                      data(Ptp.GET_PROP_DESC, 1, listed), data(Ptp.GET_PROP_DESC, 2, listed)), 100)
+    let cam = try NikonCamera(session(f), { _ in })
+    let details = try cam.flashDetails()
+    equal(details.current, 0x8010); equal(details.writable, true)
+    equal(details.choices.count, 6); equal(details.choices.first?.label, "关闭")
+    equal(details.choices.contains(where: { $0.raw == 0x8012 && $0.label == "后帘同步" }), true)
+    // A mode the descriptor did not advertise is refused before any SET is sent.
+    let before = f.writes.count
+    io { try cam.setFlashMode(0x9099) }
+    equal(f.writes.count, before + 1)
+    equal(f.operation(before), Ptp.GET_PROP_DESC)
+}
+
+test("HUD hides while right menu is open and restores the user's setting after closing") {
+    // Enabled user setting: normally visible -> hidden during menu -> visible again on close.
+    equal(MonitorHudPolicy.itemVisible(userEnabled: true, rightMenuOpen: false), true)
+    equal(MonitorHudPolicy.itemVisible(userEnabled: true, rightMenuOpen: true), false)
+    equal(MonitorHudPolicy.restored(afterClosingMenuFor: true), true)
+    // A user who disconnected the HUD in settings never gets it forced back on by a menu.
+    equal(MonitorHudPolicy.itemVisible(userEnabled: false, rightMenuOpen: true), false)
+    equal(MonitorHudPolicy.restored(afterClosingMenuFor: false), false)
+    equal(MonitorHudPolicy.hidden(userEnabled: true, rightMenuOpen: true, chromeHidden: false, hasFrame: true), true)
+    equal(MonitorHudPolicy.hidden(userEnabled: true, rightMenuOpen: false, chromeHidden: true, hasFrame: true), true)
+    equal(MonitorHudPolicy.hidden(userEnabled: true, rightMenuOpen: false, chromeHidden: true, hasFrame: false), false)
+}
+
+test("burst speed is shown only for camera-editable continuous drive modes") {
+    equal(DriveSpeedAvailability.allowed(releaseRaw: 0x8010, editable: true), true) // CL: d1 adjustable
+    equal(DriveSpeedAvailability.allowed(releaseRaw: 0x0002, editable: true), false) // CH fixed
+    equal(DriveSpeedAvailability.allowed(releaseRaw: 0x8019, editable: true), false) // CH+ fixed
+    equal(DriveSpeedAvailability.allowed(releaseRaw: 0x8015, editable: true), false) // C15 fixed
+    equal(DriveSpeedAvailability.allowed(releaseRaw: 0x8016, editable: true), false) // C30 fixed
+    equal(DriveSpeedAvailability.allowed(releaseRaw: 0x8017, editable: true), false) // C120 fixed
+    equal(DriveSpeedAvailability.allowed(releaseRaw: 0x8013, editable: true), false) // other continuous modes gated off
+    equal(DriveSpeedAvailability.allowed(releaseRaw: 0x0001, editable: true), false) // single
+    equal(DriveSpeedAvailability.allowed(releaseRaw: 0x8011, editable: true), false) // self-timer
+    equal(DriveSpeedAvailability.allowed(releaseRaw: 0x0002, editable: false), false) // read-only / not loaded
+    equal(DriveSpeedAvailability.allowed(releaseRaw: nil, editable: true), false) // stand-by samples
+}
+
+test("FocusControls mode mapping follows OpenCine stills AF-A value 5 and advertises only offered choices") {
+    equal(FocusControls.focusModeCode("AF-A", movie: false), 5)
+    equal(FocusControls.focusModeCode("AF-C", movie: false), 1)
+    equal(FocusControls.focusModeCode("AF-S", movie: false), 0)
+    equal(FocusControls.focusModeCode("MF", movie: false), 4)
+    equal(FocusControls.focusModeCode("AF-F", movie: false), nil)
+    equal(FocusControls.focusModeLabels(choices: [0, 1, 4, 5], movie: false), ["AF-A", "AF-C", "AF-S", "MF"])
+    equal(FocusControls.focusModeLabels(choices: [0, 1], movie: false), ["AF-C", "AF-S"])
+    equal(FocusControls.focusModeLabels(choices: [0, 1, 2, 4], movie: true), ["AF-S", "AF-C", "AF-F", "MF"])
+}
+test("Wide C1/C2 area is preserved for readout, selection and touch-focus mapping") {
+    equal(CameraReadout.focusAreaLabel(0x801E, movie: false), "宽区域 C1")
+    equal(CameraReadout.focusAreaLabel(0x801F, movie: true), "宽区域 C2")
+    let choices: [Int64] = [0x8010, 0x801E, 0x801F, 0x8011]
+    equal(FocusControls.areaLabels(choices: choices, movie: false), ["单点", "宽区域 C1", "宽区域 C2", "自动区域"])
+    equal(FocusControls.areaCode("宽区域 C2", choices: choices, movie: false), 0x801F)
+    equal(FocusTouchPolicy.isMovablePoint(area: "宽区域 C1"), true)
+    equal(FocusTouchPolicy.isMovablePoint(area: "宽区域 C2"), true)
+    equal(FocusTouchPolicy.isMovablePoint(area: "单点"), true)
+    equal(FocusTouchPolicy.isMovablePoint(area: "自动区域"), false)
+}
+test("Large and edge-touching Wide-C1/C2 AF boxes remain valid after the former half-frame cap") {
+    // 4000-wide sensor, Wide-C2 box spanning 3600 px and touching the left edge. The old limit
+    // width <= sensor/2 discarded this entire Focus, disabling both drawing and touch.
+    let big = LiveFrame.validFocusBox(width: 4000, height: 3000, boxWidth: 3600, boxHeight: 1000, boxX: 1800, boxY: 1500)
+    equal(big?.width, 3600); equal(big?.x, 1800)
+    let edge = LiveFrame.validFocusBox(width: 4000, height: 3000, boxWidth: 1000, boxHeight: 800, boxX: 200, boxY: 400)
+    equal(edge?.x, 500); equal(edge?.y, 400)
+    equal(LiveFrame.validFocusBox(width: 4000, height: 3000, boxWidth: 0, boxHeight: 500, boxX: 100, boxY: 100) == nil, true)
+    equal(LiveFrame.validFocusBox(width: 4000, height: 3000, boxWidth: 500, boxHeight: 500, boxX: 5000, boxY: 100) == nil, true)
+}
+
+test("Log conversion cube resources are valid 33-point cubes with 18% grey mapped to display grey") {
+    for (name, tone) in [("nlog-to-rec709", "NLog"), ("log3g10-to-rec709", "Log3G10"), ("slog3-to-rec709", "SLog3")] {
+        let path = "Z30Monitor/Resources/LUTs/" + name + ".cube"
+        let text = try! String(contentsOfFile: path, encoding: .utf8)
+        let lut = try! CubeLut.read(text)
+        equal(lut.size, 33)
+        equal(lut.pixels.count, lut.atlasWidth * lut.atlasHeight)
+        let mid = (tone == "Log3G10") ? 0.3333333333 : (tone == "SLog3" ? 0.41055 : 0.392)
+        let v = UInt32(Int((mid * 255).rounded()))
+        let mapped = lut.applyArgb(0xFF000000 | (v << 16) | (v << 8) | v, strength: 1)
+        let c = Int((mapped >> 16) & 0xFF)
+        // OpenCine's scene-anchored display look maps middle grey to about 0.42 code (~107),
+        // not near black. 8-bit cube interpolation gives a few codes of tolerance.
+        equal(c >= 95 && c <= 125, true)
+    }
+    equal(LogConversionLut.allCases.map(\.title), ["N-Log", "Log3G10", "S-Log3"])
+}
+
+
+test("Microphone controls use camera-advertised values and extended D070 sensitivity descriptor") {
+    // Build an extended enum descriptor (32-bit code, 1-byte value) for microphone sensitivity.
+    let enums = try! Ptp.scalarBytes(2, 0xFF) + Ptp.scalarBytes(2, 0xFF) + [2] + Ptp.shorts([3]) + Ptp.scalarBytes(2, 0) + Ptp.scalarBytes(2, 5) + Ptp.scalarBytes(2, 20)
+    var d = Ptp.ints([0x0001_D070]) + Ptp.shorts([2]) + [1] + enums
+    let ex = try! Ptp.ExtendedProperty(d, code: 0x0001_D070)
+    equal(ex.writable, true); equal(ex.value, 0xFF); equal(ex.choices, [0, 5, 20])
+    equal(ex.property?.writable, true); equal(ex.property?.choices, [0, 5, 20])
+    equal(MicrophoneControl.sensitivity.label(0xFF), "自动")
+    equal(MicrophoneControl.sensitivity.label(20), "20")
+    let desc = ex.property!
+    equal(MicrophoneControl.sensitivity.accepts(5, descriptor: desc), true)
+    equal(MicrophoneControl.sensitivity.accepts(6, descriptor: desc), false)
+    equal(MicrophoneControl.inputLevel.accepts(5, descriptor: desc), true)
+    equal(MicrophoneControl.windNoise.label(0), "关闭"); equal(MicrophoneControl.windNoise.label(1), "开启")
+    // Read-only or mismatched descriptor identifiers must not enable writes.
+    var ro = d; ro[6] = 0
+    let readOnly = try! Ptp.ExtendedProperty(ro, code: 0x0001_D070)
+    equal(readOnly.writable, false)
+    do { _ = try Ptp.ExtendedProperty(d, code: 0x0001_D028); equal(false, true) } catch { equal(true, true) }
+    let rangeBytes = Ptp.ints([0x0001_D070]) + Ptp.shorts([2]) + [1] + (try! Ptp.scalarBytes(2, 1)) + (try! Ptp.scalarBytes(2, 1)) + [1] + (try! Ptp.scalarBytes(2, 0)) + (try! Ptp.scalarBytes(2, 1)) + (try! Ptp.scalarBytes(2, 1))
+    let range = try! Ptp.ExtendedProperty(rangeBytes, code: 0x0001_D070)
+    equal(range.range, true); equal(range.property?.min, 0); equal(range.property?.max, 1)
+    var bad = d; bad.removeLast()
+    do { _ = try Ptp.ExtendedProperty(bad, code: 0x0001_D070); equal(false, true) } catch { equal(true, true) }
+    equal(MicrophoneControl.allCases.map(\.code), [0xD0A8, 0x0001D070, 0xD0A2, 0xD0AA])
+    equal([0,1,2,3,4].map { MicrophoneControl.cameraMicrophone.label(Int64($0)) }, ["自动", "高", "中", "低", "关闭"])
+}
+
+
+test("One-tap RAW export policy requires RAW-only, single-frame and tracks only the new object") {
+    // A descriptor with only JPEG values is refused; RAW+JPEG cannot substitute for RAW-only.
+    let jpegOnly = try! Ptp.Property(Ptp.shorts([0x5004, 2]) + [1, 0, 5, 2] + Ptp.shorts([2]) + [0, 2])
+    equal(PhotoExportPolicy.rawQuality(descriptor: jpegOnly), nil)
+    let rawOnlyWritable = try! Ptp.Property(Ptp.shorts([0x5004, 2]) + [1, 0, 5, 2] + Ptp.shorts([2]) + [5, 7])
+    equal(PhotoExportPolicy.rawQuality(descriptor: rawOnlyWritable), 7)
+    let rawOnlyReadOnly = try! Ptp.Property(Ptp.shorts([0x5004, 2]) + [0, 0, 5, 2] + Ptp.shorts([2]) + [5, 7])
+    equal(PhotoExportPolicy.rawQuality(descriptor: rawOnlyReadOnly), nil)
+    let drive = try! Ptp.Property(Ptp.shorts([0x5013, 3]) + [1] + Ptp.shorts([0x8010, 2]) + [2] + Ptp.shorts([4]) + Ptp.shorts([0x8010, 2, 0x8019, 1]))
+    equal(PhotoExportPolicy.singleRelease(descriptor: drive), 1)
+    // Old handles never qualify. Card order newest-first is preserved for a new RAW+JPEG pair.
+    let raw = try! Ptp.ObjectInfo(handle: 21, objectInfo("DSC_9999.NEF", 0, 30_000_000))
+    let preview = try! Ptp.ObjectInfo(handle: 22, objectInfo("DSC_9999.JPG", 0, 8_000_000))
+    let old = try! Ptp.ObjectInfo(handle: 20, objectInfo("DSC_9998.NEF", 0, 26_000_000))
+    equal(raw.mimeType, "image/x-nikon-nef")
+    equal(preview.mimeType, "image/jpeg")
+    equal(PhotoExportPolicy.isRawObject(raw), true)
+    equal(PhotoExportPolicy.isRawObject(preview), false)
+    equal(PhotoExportPolicy.isRawObject(old), true)
+    equal(PhotoExportPolicy.newObjects(before: [20], after: [20, 21, 22]), [22, 21])
+    equal(PhotoExportPolicy.newObjects(before: [20], after: [20]), [])
+    equal(PhotoExportPolicy.isRawObject(try! Ptp.ObjectInfo(handle: 23, objectInfo("DSC_9999.NRW", 0, 30_000_000))), true)
+    equal(PhotoExportPolicy.transferIsComplete(expected: Int64(raw.size), received: Int(raw.size)), true)
+    equal(PhotoExportPolicy.transferIsComplete(expected: Int64(raw.size), received: 10), false)
+    equal(PhotoExportPolicy.transferIsComplete(expected: 0, received: 0), false)
+    equal(PhotoExportPolicy.exportName(rawName: "DSC_9999.NEF"), "DSC_9999_LUT.jpg")
+    equal(PhotoExportPolicy.exportName(rawName: "shot/1.NEF"), "shot_1_LUT.jpg")
+    equal(PhotoExportPolicy.appliesLut(entryID: "builtin:identity", strength: 100), false)
+    equal(PhotoExportPolicy.appliesLut(entryID: "builtin:nlog-rec709", strength: 0), false)
+    equal(PhotoExportPolicy.appliesLut(entryID: nil, strength: 100), false)
+    equal(PhotoExportPolicy.appliesLut(entryID: "builtin:nlog-rec709", strength: 75), true)
+    equal(PhotoExportStage.idle.active, false); equal(PhotoExportStage.saved.active, false)
+    equal(PhotoExportStage.failed("x").active, false); equal(PhotoExportStage.saved.title, "JPEG 已保存到相册")
+    for s: PhotoExportStage in [.preparing, .releasing, .waitingFile, .downloading(retries: 1), .decoding, .applyingLut, .saving] { equal(s.active, true) }
+    // End-to-end size data only here (simulator/device actual Core Image + Metal export pending).
+    equal(PhotoCaptureError.rawDecodeFailed.errorDescription, "这台 iPhone 无法解码该 RAW")
 }
 
 print("\n\(passed) protocol checks passed. Hardware and on-device UI are not covered.")

@@ -19,3 +19,9 @@ Original SDR creative LUTs crafted for Z30Monitor (not official manufacturer LUT
 - soft-skin.cube, cool-skin.cube, peach-skin.cube (Portrait fair-skin SDR looks with neutral gray/black/white preservation)
 - japanese-airy.cube (Fresh airy cyan-tone SDR look)
 - leica-classic.cube (Sculptural rich-contrast Leica-inspired SDR look)
+
+Technical Log → Rec.709 conversion cubes (generated for Nikon Monitor; no external LUT file redistributed):
+- nlog-to-rec709.cube — Nikon N-Log (N-Gamut/BT.2020) to Rec.709. Curve from Nikon N-Log Specification 1.0.0; source matrix from OpenCine NikonMonitorColorProfile.nLogRec709.
+- log3g10-to-rec709.cube — REDWideGamutRGB/Log3G10 to Rec.709. Curve from RED white paper 915-0187 Rev C; source matrix from OpenCine NikonMonitorColorProfile.log3G10Rec709.
+- slog3-to-rec709.cube — Sony S-Log3 / S-Gamut3.Cine to Rec.709. Uses Sony's published S-Log3 transfer function (black 0.09, mid-grey 0.18 → 0.41 at 10 bit, 90% white slope) and published S-Gamut3.Cine→BT.709 linear matrix.
+These are scene-to-display conversion looks, not manufacturer creative LUTs or camera-specific measured calibration.

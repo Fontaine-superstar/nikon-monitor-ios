@@ -23,6 +23,16 @@
       "isa": "PBXBuildFile",
       "fileRef": "AA62C41790B0505FECB6F77D"
     },
+    "6639123F942C4866F026DD38": {
+      "isa": "PBXFileReference",
+      "lastKnownFileType": "sourcecode.swift",
+      "path": "Z30Monitor/UI/GyroRecorder.swift",
+      "sourceTree": "<group>"
+    },
+    "4511E82048D2A7E27306F145": {
+      "isa": "PBXBuildFile",
+      "fileRef": "6639123F942C4866F026DD38"
+    },
     "842853E3A21F0348CFC2BA74": {
       "isa": "PBXFileReference",
       "lastKnownFileType": "sourcecode.swift",
@@ -83,16 +93,6 @@
       "isa": "PBXBuildFile",
       "fileRef": "817A86B6444AC51CBAAF1AFD"
     },
-    "A05FE7E823B89623F858A3E1": {
-      "isa": "PBXFileReference",
-      "lastKnownFileType": "sourcecode.swift",
-      "path": "Z30Monitor/UI/MicrophoneMeter.swift",
-      "sourceTree": "<group>"
-    },
-    "1D70F0EE88B8CAD1859D1554": {
-      "isa": "PBXBuildFile",
-      "fileRef": "A05FE7E823B89623F858A3E1"
-    },
     "5C6562703211EA131E6F572D": {
       "isa": "PBXFileReference",
       "lastKnownFileType": "sourcecode.swift",
@@ -112,16 +112,6 @@
     "7ABF92BC3F7E6AB1F6395EA3": {
       "isa": "PBXBuildFile",
       "fileRef": "287F782155873F829E187654"
-    },
-    "0F78F05F430B651F16F74D31": {
-      "isa": "PBXFileReference",
-      "lastKnownFileType": "sourcecode.swift",
-      "path": "Z30Monitor/UI/MotionLevelFeed.swift",
-      "sourceTree": "<group>"
-    },
-    "A2EED8194F69957BE0025F45": {
-      "isa": "PBXBuildFile",
-      "fileRef": "0F78F05F430B651F16F74D31"
     },
     "0F4CFBFFFAA5EFA3DD605E60": {
       "isa": "PBXFileReference",
@@ -183,6 +173,36 @@
       "isa": "PBXBuildFile",
       "fileRef": "C14C45444B4C27FA08861DA0"
     },
+    "0550790605F887F1D01386A8": {
+      "isa": "PBXFileReference",
+      "lastKnownFileType": "sourcecode.swift",
+      "path": "Z30Monitor/Core/DriveSpeedAvailability.swift",
+      "sourceTree": "<group>"
+    },
+    "FE299A00FC92EDB6B5C572C6": {
+      "isa": "PBXBuildFile",
+      "fileRef": "0550790605F887F1D01386A8"
+    },
+    "1C6D155EF077BEE212CBBCE5": {
+      "isa": "PBXFileReference",
+      "lastKnownFileType": "sourcecode.swift",
+      "path": "Z30Monitor/Core/FocusControls.swift",
+      "sourceTree": "<group>"
+    },
+    "39EA42CBF4AAAC8D8E21DD38": {
+      "isa": "PBXBuildFile",
+      "fileRef": "1C6D155EF077BEE212CBBCE5"
+    },
+    "6D5D6F3DB1229A8F3D83D9F7": {
+      "isa": "PBXFileReference",
+      "lastKnownFileType": "sourcecode.swift",
+      "path": "Z30Monitor/Core/GyroLog.swift",
+      "sourceTree": "<group>"
+    },
+    "3FEDE0F7E3400A717D8A0138": {
+      "isa": "PBXBuildFile",
+      "fileRef": "6D5D6F3DB1229A8F3D83D9F7"
+    },
     "CF54C879C397C9FFE66CE346": {
       "isa": "PBXFileReference",
       "lastKnownFileType": "sourcecode.swift",
@@ -192,6 +212,36 @@
     "318846055731D46724666822": {
       "isa": "PBXBuildFile",
       "fileRef": "CF54C879C397C9FFE66CE346"
+    },
+    "63621E943C93F6099BCD8017": {
+      "isa": "PBXFileReference",
+      "lastKnownFileType": "sourcecode.swift",
+      "path": "Z30Monitor/Core/LogConversionLut.swift",
+      "sourceTree": "<group>"
+    },
+    "E67B9B545F12EA0612703600": {
+      "isa": "PBXBuildFile",
+      "fileRef": "63621E943C93F6099BCD8017"
+    },
+    "56D4711506D32DFA876F0746": {
+      "isa": "PBXFileReference",
+      "lastKnownFileType": "sourcecode.swift",
+      "path": "Z30Monitor/Core/MicrophoneControls.swift",
+      "sourceTree": "<group>"
+    },
+    "17CBA9C3320922FA6F4DADA4": {
+      "isa": "PBXBuildFile",
+      "fileRef": "56D4711506D32DFA876F0746"
+    },
+    "6B949BD34E0C027F7A45273E": {
+      "isa": "PBXFileReference",
+      "lastKnownFileType": "sourcecode.swift",
+      "path": "Z30Monitor/Core/MonitorHudPolicy.swift",
+      "sourceTree": "<group>"
+    },
+    "6E9DE45A82192B3047C10806": {
+      "isa": "PBXBuildFile",
+      "fileRef": "6B949BD34E0C027F7A45273E"
     },
     "4ABAFCD713CDCA8D82ADB17B": {
       "isa": "PBXFileReference",
@@ -213,6 +263,16 @@
       "isa": "PBXBuildFile",
       "fileRef": "989F7BAFA5EAE88A2BA2D8A7"
     },
+    "C031B8BE42D0CBDEBF990010": {
+      "isa": "PBXFileReference",
+      "lastKnownFileType": "sourcecode.swift",
+      "path": "Z30Monitor/Core/NikonLiveMetadata.swift",
+      "sourceTree": "<group>"
+    },
+    "4E8E52C78CA08D26F39102B0": {
+      "isa": "PBXBuildFile",
+      "fileRef": "C031B8BE42D0CBDEBF990010"
+    },
     "49BAAEA52B9341A500E51413": {
       "isa": "PBXFileReference",
       "lastKnownFileType": "sourcecode.swift",
@@ -222,6 +282,16 @@
     "699F9AE726DD61CD8B4B783F": {
       "isa": "PBXBuildFile",
       "fileRef": "49BAAEA52B9341A500E51413"
+    },
+    "2954F261B0BE0109085AFA0C": {
+      "isa": "PBXFileReference",
+      "lastKnownFileType": "sourcecode.swift",
+      "path": "Z30Monitor/Core/NikonRawPreview.swift",
+      "sourceTree": "<group>"
+    },
+    "ABE787BDAA38CF0991262BCC": {
+      "isa": "PBXBuildFile",
+      "fileRef": "2954F261B0BE0109085AFA0C"
     },
     "AEBBD779CEEBC08AE3990FCE": {
       "isa": "PBXFileReference",
@@ -233,15 +303,15 @@
       "isa": "PBXBuildFile",
       "fileRef": "AEBBD779CEEBC08AE3990FCE"
     },
-    "AAD9793B58F2B0365E457480": {
+    "CC5AE06EEE0C554A6AA4D573": {
       "isa": "PBXFileReference",
       "lastKnownFileType": "sourcecode.swift",
-      "path": "Z30Monitor/Core/ProtectedTransfer.swift",
+      "path": "Z30Monitor/Core/PhotoExif.swift",
       "sourceTree": "<group>"
     },
-    "C76218777D7878DDE57E73DE": {
+    "A685CF4373D48C70C0FEE234": {
       "isa": "PBXBuildFile",
-      "fileRef": "AAD9793B58F2B0365E457480"
+      "fileRef": "CC5AE06EEE0C554A6AA4D573"
     },
     "A30813F6974DED624B14C82F": {
       "isa": "PBXFileReference",
@@ -263,6 +333,16 @@
       "isa": "PBXBuildFile",
       "fileRef": "101DE214F3731CA03A4006EC"
     },
+    "3B83C056B2627CB686CAA919": {
+      "isa": "PBXFileReference",
+      "lastKnownFileType": "sourcecode.swift",
+      "path": "Z30Monitor/Core/RawPhotoExport.swift",
+      "sourceTree": "<group>"
+    },
+    "C993D4C998DFE45B01C53724": {
+      "isa": "PBXBuildFile",
+      "fileRef": "3B83C056B2627CB686CAA919"
+    },
     "92F6FC9C03AEE700AB6D4EF5": {
       "isa": "PBXFileReference",
       "lastKnownFileType": "sourcecode.swift",
@@ -272,16 +352,6 @@
     "8A1FDE9A32A66EB04590E15A": {
       "isa": "PBXBuildFile",
       "fileRef": "92F6FC9C03AEE700AB6D4EF5"
-    },
-    "E0C39A3D2AC8C9011F1A657D": {
-      "isa": "PBXFileReference",
-      "lastKnownFileType": "sourcecode.swift",
-      "path": "Z30Monitor/Core/ShutterHoldState.swift",
-      "sourceTree": "<group>"
-    },
-    "BE8EA64E3A29DD7272CD7A73": {
-      "isa": "PBXBuildFile",
-      "fileRef": "E0C39A3D2AC8C9011F1A657D"
     },
     "C657D09B842A48FABB1440AF": {
       "isa": "PBXFileReference",
@@ -858,6 +928,21 @@
         ]
       }
     },
+    "420E02263D06BE56A8E5FD43": {
+      "isa": "PBXFileReference",
+      "lastKnownFileType": "file.cube",
+      "path": "Z30Monitor/Resources/LUTs/log3g10-to-rec709.cube",
+      "sourceTree": "<group>"
+    },
+    "5DC1C22B6942EDFFB44BC81C": {
+      "isa": "PBXBuildFile",
+      "fileRef": "420E02263D06BE56A8E5FD43",
+      "settings": {
+        "ATTRIBUTES": [
+          "CodeSignOnCopy"
+        ]
+      }
+    },
     "AC806585E00696B60AC5B1A1": {
       "isa": "PBXFileReference",
       "lastKnownFileType": "file.cube",
@@ -867,6 +952,21 @@
     "A53D2BD46CA91D95A6160CBE": {
       "isa": "PBXBuildFile",
       "fileRef": "AC806585E00696B60AC5B1A1",
+      "settings": {
+        "ATTRIBUTES": [
+          "CodeSignOnCopy"
+        ]
+      }
+    },
+    "5ADC9E0C6F6FC7D452189449": {
+      "isa": "PBXFileReference",
+      "lastKnownFileType": "file.cube",
+      "path": "Z30Monitor/Resources/LUTs/nlog-to-rec709.cube",
+      "sourceTree": "<group>"
+    },
+    "7059286A9B34C9AE0C6E9D9C": {
+      "isa": "PBXBuildFile",
+      "fileRef": "5ADC9E0C6F6FC7D452189449",
       "settings": {
         "ATTRIBUTES": [
           "CodeSignOnCopy"
@@ -912,6 +1012,21 @@
     "29447D570B76433DAB6F34F5": {
       "isa": "PBXBuildFile",
       "fileRef": "D276272B9ECD8A6815DA39B0",
+      "settings": {
+        "ATTRIBUTES": [
+          "CodeSignOnCopy"
+        ]
+      }
+    },
+    "FCB2797467BD9452A62E8264": {
+      "isa": "PBXFileReference",
+      "lastKnownFileType": "file.cube",
+      "path": "Z30Monitor/Resources/LUTs/slog3-to-rec709.cube",
+      "sourceTree": "<group>"
+    },
+    "5244FFDF332D05D540CB41A1": {
+      "isa": "PBXBuildFile",
+      "fileRef": "FCB2797467BD9452A62E8264",
       "settings": {
         "ATTRIBUTES": [
           "CodeSignOnCopy"
@@ -1057,16 +1172,24 @@
       "children": [
         "00E657C3DF29B8B974744034",
         "C14C45444B4C27FA08861DA0",
+        "0550790605F887F1D01386A8",
+        "1C6D155EF077BEE212CBBCE5",
+        "6D5D6F3DB1229A8F3D83D9F7",
         "CF54C879C397C9FFE66CE346",
+        "63621E943C93F6099BCD8017",
+        "56D4711506D32DFA876F0746",
+        "6B949BD34E0C027F7A45273E",
         "4ABAFCD713CDCA8D82ADB17B",
         "989F7BAFA5EAE88A2BA2D8A7",
+        "C031B8BE42D0CBDEBF990010",
         "49BAAEA52B9341A500E51413",
+        "2954F261B0BE0109085AFA0C",
         "AEBBD779CEEBC08AE3990FCE",
-        "AAD9793B58F2B0365E457480",
+        "CC5AE06EEE0C554A6AA4D573",
         "A30813F6974DED624B14C82F",
         "101DE214F3731CA03A4006EC",
-        "92F6FC9C03AEE700AB6D4EF5",
-        "E0C39A3D2AC8C9011F1A657D"
+        "3B83C056B2627CB686CAA919",
+        "92F6FC9C03AEE700AB6D4EF5"
       ],
       "name": "Core",
       "sourceTree": "<group>"
@@ -1093,16 +1216,15 @@
       "children": [
         "364BFBADFD7D81EE4D0CA5D4",
         "AA62C41790B0505FECB6F77D",
+        "6639123F942C4866F026DD38",
         "842853E3A21F0348CFC2BA74",
         "29D549E581CB71DDB8369341",
         "76867A5F783FAAEB297C8C50",
         "4E44A821A511513315D55E41",
         "CB726D0864184777D58BF8AE",
         "817A86B6444AC51CBAAF1AFD",
-        "A05FE7E823B89623F858A3E1",
         "5C6562703211EA131E6F572D",
         "287F782155873F829E187654",
-        "0F78F05F430B651F16F74D31",
         "0F4CFBFFFAA5EFA3DD605E60",
         "DA074F6C30E797CD6D6B6CD9",
         "ED29DF7C7AC3606C6FA491C4"
@@ -1150,10 +1272,13 @@
         "05A056D60EA7B38E5C00FBA2",
         "F6749709FDBB4A2DD762AA6E",
         "C9B3D4F78E68ED569FEB2981",
+        "420E02263D06BE56A8E5FD43",
         "AC806585E00696B60AC5B1A1",
+        "5ADC9E0C6F6FC7D452189449",
         "6F8EAEC5EADDB3B4E119D1F0",
         "28DF2E1C8224EE8F76342103",
         "D276272B9ECD8A6815DA39B0",
+        "FCB2797467BD9452A62E8264",
         "F3C4224E03984E6D12CE75DD",
         "1334A4EA334E26DFB674E34B",
         "9D0D4AE55222F77B62A7ABE1",
@@ -1218,32 +1343,39 @@
       "files": [
         "A249FD57DE8D03315F4BE29A",
         "4A6CF3605189469283BEE93F",
+        "4511E82048D2A7E27306F145",
         "26EDD0AF4DAEEDC51349285A",
         "492E7FC9052FDB14C718B2CF",
         "B63992A528D3935AC7B78B56",
         "06CA9A689A46BC22C3832E1E",
         "CD72CF150B24C4FF6BF644D8",
         "84CB3AA3116F64CBBCEFC646",
-        "1D70F0EE88B8CAD1859D1554",
         "E97A38651ED4C9F3CC5F524D",
         "7ABF92BC3F7E6AB1F6395EA3",
-        "A2EED8194F69957BE0025F45",
         "20E01DC510C67A302CA40551",
         "5A3397C940D4AB8EE7DA9AA2",
         "7D70B4BE9C2AD83004DA7D03",
         "DC8409318EBAB7EF8EC54747",
         "726E888FB4D9267D3A9843D2",
         "41D59AE12D86B0A02C067B06",
+        "FE299A00FC92EDB6B5C572C6",
+        "39EA42CBF4AAAC8D8E21DD38",
+        "3FEDE0F7E3400A717D8A0138",
         "318846055731D46724666822",
+        "E67B9B545F12EA0612703600",
+        "17CBA9C3320922FA6F4DADA4",
+        "6E9DE45A82192B3047C10806",
         "E6B43D2846A91E87BAD408CD",
         "35C6BE119FD2B9DF368A6885",
+        "4E8E52C78CA08D26F39102B0",
         "699F9AE726DD61CD8B4B783F",
+        "ABE787BDAA38CF0991262BCC",
         "3F5C94379FECF452110F513D",
-        "C76218777D7878DDE57E73DE",
+        "A685CF4373D48C70C0FEE234",
         "74196CD70E3988E03F59AE33",
         "6E3E8F918A6815B77BEC6C68",
+        "C993D4C998DFE45B01C53724",
         "8A1FDE9A32A66EB04590E15A",
-        "BE8EA64E3A29DD7272CD7A73",
         "AF52D2A8EDA6D3C9FBD33264"
       ],
       "runOnlyForDeploymentPostprocessing": 0
@@ -1300,10 +1432,13 @@
         "FD4DF8425073D3443BAB5798",
         "2B2F548A91F8F2B7B5C50922",
         "E1E4F21343109C6EA7D3346C",
+        "5DC1C22B6942EDFFB44BC81C",
         "A53D2BD46CA91D95A6160CBE",
+        "7059286A9B34C9AE0C6E9D9C",
         "B66D91C32FD9C6B313A6652B",
         "BE4F3D40DCBE40941D7EE5F9",
         "29447D570B76433DAB6F34F5",
+        "5244FFDF332D05D540CB41A1",
         "0CCE4EE7011807C2D0A3E075",
         "1C1DBD868DDC8FFB41B2D2AC",
         "D4BD4DACA64CECC089CEA0F6",
@@ -1319,12 +1454,12 @@
       "buildSettings": {
         "ASSETCATALOG_COMPILER_APPICON_NAME": "AppIcon",
         "CODE_SIGN_STYLE": "Automatic",
-        "CURRENT_PROJECT_VERSION": "2",
+        "CURRENT_PROJECT_VERSION": "18",
         "DEVELOPMENT_TEAM": "",
         "GENERATE_INFOPLIST_FILE": "NO",
         "INFOPLIST_FILE": "Z30Monitor/Info.plist",
         "IPHONEOS_DEPLOYMENT_TARGET": "16.0",
-        "MARKETING_VERSION": "1.0.5",
+        "MARKETING_VERSION": "1.0.20",
         "PRODUCT_BUNDLE_IDENTIFIER": "dev.local.z30monitor.ios",
         "PRODUCT_NAME": "$(TARGET_NAME)",
         "SWIFT_EMIT_LOC_STRINGS": "YES",
@@ -1347,12 +1482,12 @@
       "buildSettings": {
         "ASSETCATALOG_COMPILER_APPICON_NAME": "AppIcon",
         "CODE_SIGN_STYLE": "Automatic",
-        "CURRENT_PROJECT_VERSION": "2",
+        "CURRENT_PROJECT_VERSION": "18",
         "DEVELOPMENT_TEAM": "",
         "GENERATE_INFOPLIST_FILE": "NO",
         "INFOPLIST_FILE": "Z30Monitor/Info.plist",
         "IPHONEOS_DEPLOYMENT_TARGET": "16.0",
-        "MARKETING_VERSION": "1.0.5",
+        "MARKETING_VERSION": "1.0.20",
         "PRODUCT_BUNDLE_IDENTIFIER": "dev.local.z30monitor.ios",
         "PRODUCT_NAME": "$(TARGET_NAME)",
         "SWIFT_EMIT_LOC_STRINGS": "YES",

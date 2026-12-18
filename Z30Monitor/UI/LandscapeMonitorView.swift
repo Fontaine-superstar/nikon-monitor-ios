@@ -18,7 +18,6 @@ import Photos
 ///   • right rail: 辅助监看 · 构图辅助 · 画幅参考 · 录制/拍摄 (red key at 50 %) · 防抖 · 曝光补偿 · LUT.
 struct LandscapeMonitorView: View {
     @EnvironmentObject var model: MonitorModel
-    @ObservedObject var mic: MicrophoneMeter
     @Binding var page: MonitorPage
     let renderer: MonitorRenderer?
     @StateBox private var panel: AssistPanelKind? = nil
@@ -27,10 +26,15 @@ struct LandscapeMonitorView: View {
     /// tiles (波形图 / 直方图 / 存储 / 格式 / 麦克风) and the status badges for an unobstructed
     /// picture. Monitoring overlays (grid, peaking, zebra…) stay as they are.
     @StateBox private var chromeHidden = false
-    @StateBox private var shutterPressed = false
+    /// The window's own safe-area insets. Read from the key window because the full-bleed root
+    /// ignores the safe area and SwiftUI then reports zero insets inside it. This is the same
+    /// inset the system uses for the notch / Dynamic Island and the home indicator.
+    @StateBox private var windowSafeInsets = EdgeInsets()
+    /// The 辅助监看 panel opens a dedicated HUD submenu rather than listing its controls inline.
+    @StateBox private var hudSubmenu = false
 
     enum AssistPanelKind: String, Identifiable {
-        case assist, composition, aspect, lut
+        case assist, composition, aspect, lut, flash, focus, microphone
         var id: String { rawValue }
         var title: String {
             switch self {
@@ -38,29 +42,56 @@ struct LandscapeMonitorView: View {
             case .composition: return "构图辅助"
             case .aspect: return "画幅参考"
             case .lut: return "LUT"
+            case .flash: return "闪光控制"
+            case .focus: return "对焦模式"
+            case .microphone: return "麦克风"
             }
         }
     }
 
     var body: some View {
         GeometryReader { proxy in
+            // Full-screen canvas. Both side rails take the same outer width (right rail + one
+            // safe-area gutter), so the preview is horizontally centred on the display. Controls
+            // keep their previous sizes; only the dark rail backgrounds extend into the safe
+            // gutter, and the interactive rail content is inset away from the notch / island.
+            let gutter = max(windowSafeInsets.leading, windowSafeInsets.trailing)
+            let railOuter = max(MonitorGlass.railWidth, MonitorGlass.rightRailWidth) + gutter
+            // Picture + HUD (everything in the centre ZStack) shift left as one unit; rails do not.
+            let railLeftShift = max(0, Self.previewLeftShift)
+            let effectiveRailOuter = railOuter - railLeftShift
             HStack(spacing: 0) {
-                leftRail(insets: proxy.safeAreaInsets)
+                leftRail(insets: windowSafeInsets, outerWidth: max(MonitorGlass.railWidth, effectiveRailOuter))
                 ZStack {
                     MonitorUI.voidBlack
                     liveFrame
-                    chrome(insets: proxy.safeAreaInsets)
+                    chrome(insets: windowSafeInsets)
                     // p1-style quick-menu popup: full-height column docked at the trailing edge of
                     // the preview (left of the right rail). Tapping the preview closes it.
                     if let kind = panel {
                         ZStack(alignment: .trailing) {
+                            // Full-preview transparent scrim. A tap anywhere outside the popup card
+                            // closes it. HUD visibility is derived from the panel's state, so it
+                            // returns in the same transaction that removes the panel.
                             Color.black.opacity(0.001)
                                 .contentShape(Rectangle())
-                                .onTapGesture { panel = nil }
-                            popupContent(kind)
+                                .onTapGesture { closeRightOverlay() }
+                            // 辅助监看 primary stays at the right; its child (HUD / 构图辅助 /
+                            // 画幅参考) appears directly to its left as a second glass card.
+                            HStack(alignment: .center, spacing: 8) {
+                                if kind == .assist, let sub = assistSubmenu {
+                                    assistSubPanel(sub)
+                                }
+                                popupContent(kind)
+                            }
+                            // Both cards share the same symmetric vertical inset and are centred
+                            // on the screen's horizontal centre line.
+                            .padding(.vertical, popupVerticalInset)
+                            .padding(.trailing, 10)
+                            .padding(.leading, 10)
                         }
                         .zIndex(20)
-                        .transition(.move(edge: .trailing))
+                        .transition(.move(edge: .trailing).combined(with: .opacity))
                     }
                     // p1-style top-bar edit popup (快门 / 光圈 / ISO / 白平衡 / 优化校准 / 连拍):
                     // same full-height trailing column; tap the preview to dismiss.
@@ -68,59 +99,154 @@ struct LandscapeMonitorView: View {
                         ZStack(alignment: .trailing) {
                             Color.black.opacity(0.001)
                                 .contentShape(Rectangle())
-                                .onTapGesture { model.closeExposure() }
+                                .onTapGesture { closeRightOverlay() }
                             TopBarEditPopup(field: field)
+                                // Every top-bar / rail dial is the same card style and inset as 画幅参考:
+                                // system Liquid Glass with rounded corners, 10 pt from the edges and
+                                // clear of the notch and the home indicator.
+                                .padding(.vertical, popupVerticalInset)
+                                .padding(.trailing, 10)
+                                .padding(.leading, 10)
                         }
                         .zIndex(25)
-                        .transition(.move(edge: .trailing))
+                        .transition(.move(edge: .trailing).combined(with: .opacity))
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .clipped()
-                rightRail(insets: proxy.safeAreaInsets)
+                rightRail(insets: windowSafeInsets, outerWidth: railOuter)
             }
+            .frame(width: proxy.size.width, height: proxy.size.height)
+            .onAppear {
+                windowSafeInsets = Self.readSafeAreaInsets()
+                #if DEBUG
+                let args = ProcessInfo.processInfo.arguments
+                if args.contains("-debugPanelComposition") { panel = .composition }
+                if args.contains("-debugPanelAssist") { panel = .assist }
+                if args.contains("-debugPanelFlash") { panel = .flash }
+                if args.contains("-debugPanelFocus") { panel = .focus }
+                if args.contains("-debugFocusData") { model.debugSeedFocusFlash() }
+                if args.contains("-debugPhotoExport") { model.photoExportStage = .downloading(retries: 0) }
+                if args.contains("-debugPhotoSaved") { model.debugPhotoSavedBanner() }
+                if let i = args.firstIndex(of: "-debugScope"), i + 1 < args.count {
+                    enlarged = args[i + 1] == "histogram" ? .histogram : (args[i + 1] == "waveform" ? .waveform : nil)
+                }
+                if args.contains("-debugPanelMic") { model.debugSeedMicControls(); panel = .microphone }
+                if let i = args.firstIndex(of: "-debugAssistSub"), i + 1 < args.count,
+                   let sub = AssistSubmenu(rawValue: args[i + 1]) {
+                    panel = .assist
+                    assistSubmenu = sub
+                }
+                if args.contains("-debugClosePanelAfter") {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) { closeRightOverlay() }
+                }
+                #endif
+            }
+            .onChange(of: windowSafeInsets) { _ in }
             .overlay {
                 if let kind = enlarged {
+                    // Enlarged scopes are monitor HUD too: use native Liquid Glass behind the
+                    // chart for legibility over any frame, with clear margins inside the safe
+                    // area. The plot itself keeps its transparent trace/grid.
                     EnlargedScopeView(kind: kind, snapshot: model.scopes) { enlarged = nil }
-                        .padding(.top, proxy.safeAreaInsets.top).padding(.bottom, proxy.safeAreaInsets.bottom)
+                        .padding(.top, windowSafeInsets.top + 4)
+                        .padding(.bottom, windowSafeInsets.bottom + 4)
+                        .padding(.horizontal, 10)
                         .zIndex(30)
                 }
             }
         }
-        // Span the full screen width. Without this the whole row is inset by the landscape notch
-        // safe area on one side only, so the preview sat ~50 pt off centre (measured on the
-        // simulator: 345 px left vs 195 px right of content at 3x). Both rails ignore the vertical
-        // safe area themselves; here the horizontal one is released so the picture is centred
-        // between them. The rails are 54 / 76 pt wide with centred icons, wider than the notch.
-        .ignoresSafeArea(.container, edges: .horizontal)
+        // The canvas itself spans the full display; the controls above read the real window
+        // insets explicitly instead of using the zero insets SwiftUI reports here.
+        .ignoresSafeArea()
         .animation(.easeInOut(duration: 0.18), value: panel)
         .animation(.easeInOut(duration: 0.18), value: model.editingField)
         .animation(.easeInOut(duration: 0.16), value: enlarged)
         .onChange(of: page) { newPage in
-            panel = nil; enlarged = nil
-            if newPage != .picture { model.closeExposure() }
+            enlarged = nil
+            closeRightOverlay()
         }
+        .onChange(of: panel) { newPanel in
+            if newPanel != .assist { hudSubmenu = false }
+        }
+    }
+
+    /// Right-side popup/field editor is open. While it is visible the picture HUD (top info
+    /// bar, bottom glass tiles, status badges, AF brackets and tool overlays) is hidden so it
+    /// does not compete with the translucent menu. HUD visibility is derived, never persisted:
+    /// the user's `hudEnabled` and individual module switches are untouched, and closing the
+    /// menu (blank tap, panel button, rail button, page change) restores exactly the HUD that
+    /// was configured before opening.
+    private var rightOverlayOpen: Bool { panel != nil || model.editingField != nil }
+    /// Left shift of the preview picture + its HUD as one unit. The actual display has a wider
+    /// right tool rail than left menu plus asymmetric notch gutters; subtracting this from the
+    /// left rail's outer footprint moves the preview and HUD straight left by the same amount
+    /// while the right rail stays docked. It also turns a small gray strip at the left of the
+    /// picture into usable image area. Controls stay full-size and inside the safe area.
+    static let previewLeftShift: CGFloat = 14
+
+    /// Right-side submenu state inside 辅助监看: nil = primary 辅助监看 panel, otherwise its
+    /// child menu appears as a second glass card immediately to the LEFT of the primary card.
+    @StateBox private var assistSubmenu: AssistSubmenu? = nil
+    enum AssistSubmenu: String { case hud, composition, aspect }
+
+    /// Vertical inset shared by BOTH ends of every right-side popup (right rail panels AND
+    /// top-bar/numeric field editors). A single value guarantees the card's geometric centre
+    /// equals the screen's horizontal centre line. The previous top = safeTop + 10 and bottom =
+    /// max(12, safeBottom + 10) differed whenever the notch-side top inset and Home-indicator
+    /// bottom inset were unequal, shifting the whole panel upward or downward.
+    private var popupVerticalInset: CGFloat {
+        max(windowSafeInsets.top, windowSafeInsets.bottom) + 10
+    }
+
+    /// One close path for the scrim, right-rail background and any explicit close buttons.
+    private func closeRightOverlay() {
+        panel = nil
+        hudSubmenu = false
+        assistSubmenu = nil
+        if model.editingField != nil { model.closeExposure() }
+    }
+
+    /// Reads the key window's UIKit safe-area insets, including the horizontal notch / Dynamic
+    /// Island gutter in landscape and the bottom home-indicator strip.
+    private static func readSafeAreaInsets() -> EdgeInsets {
+        let windows = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap { $0.windows }
+        guard let window = windows.first(where: { $0.isKeyWindow }) ?? windows.first else { return EdgeInsets() }
+        let i = window.safeAreaInsets
+        return EdgeInsets(top: i.top, leading: i.left, bottom: i.bottom, trailing: i.right)
     }
 
     // MARK: - Left rail
 
     /// Left rail: 画面 / 连拍 / 媒体 / 设置 — enlarged icon-over-caption tabs evenly distributed in
     /// four equal bands. 连拍 opens the drive-mode popup (photo mode only).
-    private func leftRail(insets: EdgeInsets) -> some View {
-        LeftRailTabs(page: $page, driveActive: model.editingField == .release,
-                     onReselect: {
-            // 画面 tapped again: toggle the on-screen info (top bar + bottom tiles + badges).
-            panel = nil
-            enlarged = nil
-            chromeHidden.toggle()
-        }) {
-            panel = nil
-            if model.editingField == .release {
-                model.closeExposure()
-            } else {
-                model.loadProperty(.release)
+    private func leftRail(insets: EdgeInsets, outerWidth: CGFloat) -> some View {
+        ZStack(alignment: .leading) {
+            MonitorGlass.railSurface
+            LeftRailTabs(page: $page, driveActive: model.editingField == .release,
+                         onReselect: {
+                // 画面 tapped again: if a right-side menu is open it closes and the HUD returns;
+                // only when no menu is open does this toggle the user's manual HUD visibility.
+                if rightOverlayOpen || enlarged != nil {
+                    enlarged = nil
+                    closeRightOverlay()
+                } else {
+                    chromeHidden.toggle()
+                }
+            }) {
+                panel = nil
+                if model.editingField == .release {
+                    model.closeExposure()
+                } else {
+                    model.loadProperty(.release)
+                }
             }
+            .frame(width: MonitorGlass.railWidth)
+            .padding(.leading, insets.leading)
         }
+        .frame(width: outerWidth, alignment: .leading)
     }
 
     // MARK: - Live frame + overlays
@@ -134,11 +260,17 @@ struct LandscapeMonitorView: View {
                     ZStack {
                         FrameOverlay(geometry: model.focusGeometry, image: model.currentImage, grid: model.grid,
                                      mirror: model.mirror,
-                                     focusVisible: model.hudEnabled && model.overlayShown(.afBrackets),
+                                     focusVisible: MonitorHudPolicy.itemVisible(userEnabled: model.hudEnabled, rightMenuOpen: rightOverlayOpen) && model.overlayShown(.afBrackets),
                                      falseColor: model.falseColor,
                                      splitVisible: splitVisible && model.overlayShown(.splitHandle), splitPos: $model.lutSplitPos,
+                                     hudVisible: !rightOverlayOpen,
                                      onSplitFinished: { model.saveLutSettings() })
+                        // Composition guides are not HUD chrome. Keep the grid / aspect frame /
+                        // horizon visible while their own right-side menu is open, so each change
+                        // can be previewed immediately behind the translucent card.
                         CompositionOverlay(rect: rect, aspect: model.aspectGuide, level: model.levelEnabled,
+                                           rollDegrees: model.cameraMetadata?.angles?.rollDegrees,
+                                           pitchDegrees: model.cameraMetadata?.angles?.pitchDegrees,
                                            crosshair: model.crosshair, centerDot: model.centerDot)
                     }
                     .contentShape(Rectangle())
@@ -151,7 +283,6 @@ struct LandscapeMonitorView: View {
                         guard x >= 0, x <= 1, y >= 0, y <= 1 else { return }
                         model.touchFocus(geometry: f, x: model.mirror ? 1 - x : x, y: y)
                     }
-                    .onTapGesture(count: 2) { model.zoom2x.toggle() }
                 }
             }
         }
@@ -192,13 +323,18 @@ struct LandscapeMonitorView: View {
         // live frame (touch focus etc.). The connection prompt stays until a frame arrives.
         // Independently of that, each of the three overlay items can be switched off for good in
         // 设置 → 辅助监看; a switched-off item is not rendered at all (not blanked in place).
-        let hidden = chromeHidden && model.hasFrame
+        // `hudEnabled` is the single screen-HUD switch controlled from 辅助监看 → HUD 监看.
+        // It must actually gate the top readout bar, bottom glass tiles and status badges; tying
+        // it only to the AF bracket and the readout polling left visible HUD chrome on screen
+        // after switching it off. Hidden chrome also stops taking touches (allowHitTesting).
+        let hidden = MonitorHudPolicy.hidden(userEnabled: model.hudEnabled, rightMenuOpen: rightOverlayOpen,
+                                              chromeHidden: chromeHidden, hasFrame: model.hasFrame)
         let showTop = model.overlayShown(.topBar)
         let showTiles = model.overlayShown(.bottomTiles)
         let showBadges = model.overlayShown(.statusBadges)
         return VStack(spacing: 0) {
             if !hidden && showTop { topBar }
-            if !model.hasFrame {
+            if !model.hasFrame && !rightOverlayOpen {
                 connectionPrompt.padding(.top, hidden ? 0 : 6)
             } else if !hidden && showBadges && (model.frameStalledSeconds != nil || recordingText != nil) {
                 HStack(spacing: 6) {
@@ -213,11 +349,41 @@ struct LandscapeMonitorView: View {
         }
         .padding(.horizontal, 6)
         .padding(.top, hidden ? insets.top : insets.top + 6)
-        // The root layout already sits inside the vertical safe area; adding insets.bottom again
-        // doubled the gap, so the tiles hung ~48 pt above the bottom edge. Keep a 4 pt visual inset.
-        .padding(.bottom, 4)
-        .allowsHitTesting(!hidden)
+        // Measured against the PHYSICAL screen edges: the top readout bar sits insets.top + 6
+        // from the top. The lower HUD previously added insets.bottom + 6 while the top often had
+        // zero safe inset in landscape, leaving it ~20 pt higher than the top HUD. Use the same
+        // top-inset + 6 value at the bottom (the full-screen canvas is edge-to-edge). This is the
+        // operator's explicit request for equal top/bottom distances; the lower tiles now enter
+        // the Home indicator region as far as necessary to achieve that equal margin.
+        .padding(.bottom, insets.top + 6)
+        .overlay(alignment: .top) {
+            if !model.videoMode && model.photoExportStage != .idle && !hidden {
+                photoExportStatusChip
+                    .padding(.top, insets.top + 58)
+            }
+        }
+        .allowsHitTesting(!(hidden && model.hasFrame))
         .animation(.easeInOut(duration: 0.18), value: chromeHidden)
+        .animation(.easeInOut(duration: 0.16), value: model.hudEnabled)
+    }
+
+    /// Photo shutter feedback. This is a native status capsule (not a modal) so the operator
+    /// can keep seeing live view. It never says "saved" until PhotoKit confirmed the JPEG write.
+    private var photoExportStatusChip: some View {
+        let stage = model.photoExportStage
+        return HStack(spacing: 6) {
+            if stage.active { ProgressView().controlSize(.mini).tint(MonitorUI.cyan) }
+            else if case .saved = stage { Image(systemName: "checkmark.circle.fill").foregroundColor(MonitorUI.live) }
+            else { Image(systemName: "exclamationmark.triangle.fill").foregroundColor(MonitorUI.warning) }
+            Text(stage.title).font(.system(size: 11, weight: .semibold)).foregroundColor(.white)
+                .lineLimit(2).minimumScaleFactor(0.8)
+        }
+        .padding(.horizontal, 11).padding(.vertical, 6)
+        .background(Capsule().fill(Color.black.opacity(0.72)))
+        .overlay(Capsule().stroke(MonitorGlass.border, lineWidth: 0.7))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(stage.title)
+        .transition(.opacity)
     }
 
     /// Top readout bar, wireframe order: 焦距 · 快门 · 光圈 · ISO · WB · 设定优化校准 ·
@@ -312,18 +478,23 @@ struct LandscapeMonitorView: View {
         let tileH: CGFloat = 64
         let tileW: CGFloat = 130
         return HStack(alignment: .bottom, spacing: 8) {
-            VStack(spacing: 8) {
-                scopeTile(.waveform, "波形图").frame(width: tileW, height: tileH)
-                scopeTile(.histogram, "直方图").frame(width: tileW, height: tileH)
+            if model.hudShown(.waveform) || model.hudShown(.histogram) {
+                VStack(spacing: 8) {
+                    if model.hudShown(.waveform) { scopeTile(.waveform, "波形图").frame(width: tileW, height: tileH) }
+                    if model.hudShown(.histogram) { scopeTile(.histogram, "直方图").frame(width: tileW, height: tileH) }
+                }
             }
             Spacer(minLength: 4)
-            storageTile.frame(width: tileW, height: tileH)
+            if model.hudShown(.storage) { storageTile.frame(width: tileW, height: tileH) }
             Spacer(minLength: 4)
-            VStack(spacing: 8) {
-                formatTile.frame(width: tileW, height: tileH)
-                micTile.frame(width: tileW, height: tileH)
+            if model.hudShown(.format) || model.hudShown(.mic) {
+                VStack(spacing: 8) {
+                    if model.hudShown(.format) { formatTile.frame(width: tileW, height: tileH) }
+                    if model.hudShown(.mic) { micTile.frame(width: tileW, height: tileH) }
+                }
             }
         }
+        .animation(.easeInOut(duration: 0.16), value: model.hiddenOverlays)
     }
 
     private func scopeTile(_ kind: ScopeKind, _ title: String) -> some View {
@@ -337,6 +508,11 @@ struct LandscapeMonitorView: View {
             }
             Text(title).font(.system(size: 10, weight: .bold)).foregroundColor(.white.opacity(on ? 1 : 0.5))
                 .padding(6)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color.black.opacity(on ? 0.26 : 0.12))
+                )
+                .padding(3)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .liquidGlass(cornerRadius: 14)
@@ -393,7 +569,7 @@ struct LandscapeMonitorView: View {
             }
             .frame(height: 4)
             Text(capacityLine).font(.system(size: 8, weight: .medium)).monospacedDigit()
-                .foregroundColor(.white.opacity(0.82)).lineLimit(1).minimumScaleFactor(0.6)
+                .foregroundColor(.white.opacity(0.82)).lineLimit(1).minimumScaleFactor(0.35)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .padding(.horizontal, 6).padding(.vertical, 5)
@@ -447,50 +623,63 @@ struct LandscapeMonitorView: View {
         .accessibilityLabel("视频或照片格式 \(formatText)")
     }
 
-    /// 麦克风信息: the camera body does not expose microphone levels over PTP, so the tile always
-    /// reads the iPhone microphone (two channel bars + dBFS value), in photo and video mode.
+    /// 麦克风信息: the body's own stereo live-view sound indicator (LiveViewObject header bytes
+    /// 824–827, or 388–391 in the version-1.0 header), the same segmented meter the body draws.
+    /// No phone microphone access is used: audio is mixed in the camera, not on the monitor.
     private var micTile: some View {
-        let lv = mic.levels.count > 1 ? mic.levels : [-60, -60]
+        let audio = model.cameraMetadata?.audio
         return VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 3) {
                 Text("麦克风信息").font(.system(size: 10, weight: .bold)).foregroundColor(.white)
                 Spacer(minLength: 0)
-                Text("iPhone").font(.system(size: 7.5, weight: .semibold)).foregroundColor(.white.opacity(0.55))
+                Text(audio == nil ? "—" : "相机").font(.system(size: 7.5, weight: .semibold)).foregroundColor(.white.opacity(0.55))
             }
-            if !mic.active {
-                Text(mic.status ?? "正在启动麦克风…")
-                    .font(.system(size: 8.5, weight: .medium)).foregroundColor(.white.opacity(0.75))
-                    .lineLimit(2).minimumScaleFactor(0.7)
-                Spacer(minLength: 0)
-            } else {
+            if let audio {
                 ForEach(0..<2, id: \.self) { i in
+                    let segment = i == 0 ? audio.currentLeft : audio.currentRight
+                    let peak = i == 0 ? audio.peakLeft : audio.peakRight
+                    let db = NikonLiveMetadata.Audio.decibels(segment: segment)
                     HStack(spacing: 3) {
-                        Text("\(i + 1)").font(.system(size: 8, weight: .semibold)).monospacedDigit()
+                        Text(i == 0 ? "L" : "R").font(.system(size: 8, weight: .semibold)).monospacedDigit()
                             .foregroundColor(.white.opacity(0.65)).frame(width: 7, alignment: .leading)
                         GeometryReader { geo in
                             ZStack(alignment: .leading) {
                                 Capsule().fill(Color.white.opacity(0.22))
-                                Capsule().fill(Color.white.opacity(0.9))
-                                    .frame(width: max(2, geo.size.width * CGFloat(Self.micFraction(lv[i]))))
+                                Capsule().fill(CameraAudioMeterColour.colour(decibels: db))
+                                    .frame(width: max(2, geo.size.width * CGFloat(max(0, min(1, CGFloat(segment) / CGFloat(NikonLiveMetadata.Audio.maximumSegment))))))
+                                Capsule().fill(Color.white.opacity(0.92))
+                                    .frame(width: 1.2)
+                                    .offset(x: max(0, geo.size.width * CGFloat(peak) / CGFloat(NikonLiveMetadata.Audio.maximumSegment) - 1))
                             }
                         }
                         .frame(height: 5)
-                        Text("\(Int(lv[i].rounded()))").font(.system(size: 7.5, weight: .medium)).monospacedDigit()
+                        Text("\(Int(db.rounded()))").font(.system(size: 7.5, weight: .medium)).monospacedDigit()
                             .foregroundColor(.white.opacity(0.72)).frame(width: 18, alignment: .trailing)
                     }
                     .frame(height: 9)
                 }
+            } else {
+                Text(model.hasFrame ? "相机未报告音频" : "等待相机画面")
+                    .font(.system(size: 8.5, weight: .medium)).foregroundColor(.white.opacity(0.75))
+                    .lineLimit(2).minimumScaleFactor(0.7)
+                Spacer(minLength: 0)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .padding(6)
         .liquidGlass(cornerRadius: 14)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            hudSubmenu = false
+            assistSubmenu = nil
+            panel = .microphone
+        }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("麦克风信息，iPhone 双声道电平 \(Int(lv[0].rounded())) 与 \(Int(lv[1].rounded())) dB")
-    }
-
-    private static func micFraction(_ db: Float) -> Float {
-        min(1, max(0, (db + 45) / 48))
+        .accessibilityAddTraits(.isButton)
+        .accessibilityHint("打开麦克风调节")
+        .accessibilityLabel(audio.map { a in
+            "相机麦克风信息，左声道 \(Int(a.leftLevelDB.rounded())) 分贝，右声道 \(Int(a.rightLevelDB.rounded())) 分贝"
+        } ?? "相机麦克风信息，相机未报告")
     }
 
     // MARK: - Connection prompt / status badges
@@ -506,9 +695,9 @@ struct LandscapeMonitorView: View {
     }
 
     @ViewBuilder private var promptStatus: some View {
-        if model.rapidActive || model.connecting {
+        if model.connecting {
             ProgressView().controlSize(.small).tint(MonitorGlass.cyan)
-            Text(model.connecting ? "正在连接相机…" : (model.notice.isEmpty ? "保护速传" : model.notice))
+            Text("正在连接相机…")
                 .font(.system(size: 11, weight: .medium)).foregroundColor(.white).lineLimit(1)
         } else if model.connected {
             Circle().fill(MonitorUI.live).frame(width: 7, height: 7)
@@ -524,7 +713,7 @@ struct LandscapeMonitorView: View {
     }
 
     @ViewBuilder private var promptAction: some View {
-        if model.rapidActive || model.connecting {
+        if model.connecting {
             EmptyView()
         } else if model.connected {
             if !model.monitoring {
@@ -626,9 +815,9 @@ struct LandscapeMonitorView: View {
                            bottom: h / 2 + key / 2 + margin + lowerStep / 2, lowerStep: lowerStep)
     }
 
-    private func rightRail(insets: EdgeInsets) -> some View {
+    private func rightRail(insets: EdgeInsets, outerWidth: CGFloat) -> some View {
         GeometryReader { proxy in
-            let w = proxy.size.width
+            let w = MonitorGlass.rightRailWidth
             let h = proxy.size.height                      // full screen height
             let m = Self.railMetrics(screenHeight: h, insetsTop: insets.top, insetsBottom: insets.bottom)
             ZStack {
@@ -640,20 +829,28 @@ struct LandscapeMonitorView: View {
                 }
                 recKey(outer: m.keyOuter).position(x: w / 2, y: h / 2)
             }
+            // Taps on the right rail's empty background close an open right panel/field popup
+            // (and restore the HUD) just like tapping the picture. Buttons above handle their
+            // own taps first, so rail selections keep working.
+            .background(
+                Color.black.opacity(0.001)
+                    .contentShape(Rectangle())
+                    .onTapGesture { closeRightOverlay() }
+            )
             .frame(width: w, height: h)
         }
-        .ignoresSafeArea(.container, edges: .vertical)
         .frame(width: MonitorGlass.rightRailWidth)
-        .background(MonitorGlass.railSurface.ignoresSafeArea())
-        .overlay(alignment: .leading) { Rectangle().fill(MonitorGlass.border).frame(width: 1).ignoresSafeArea() }
+        .padding(.trailing, insets.trailing)
+        .frame(width: outerWidth, alignment: .trailing)
+        .background(MonitorGlass.railSurface)
+        .overlay(alignment: .leading) { Rectangle().fill(MonitorGlass.border).frame(width: 1) }
     }
 
     private func rightUpperSlots(_ k: CGFloat) -> [AnyView] {
         [
-            AnyView(rightTab("辅助监看", icon: "eye", kind: .assist, scale: k, on: model.peaking || model.zebra || model.falseColor)),
-            AnyView(rightTab("构图辅助", icon: "square.grid.3x3", kind: .composition, scale: k,
-                             on: model.grid > 0 || model.levelEnabled || model.crosshair || model.centerDot)),
-            AnyView(rightTab("画幅参考", icon: "aspectratio", kind: .aspect, scale: k, on: model.aspectGuide != .none)),
+            AnyView(rightTab("辅助监看", icon: "eye", kind: .assist, scale: k, on: model.peaking || model.zebra || model.falseColor || model.grid > 0 || model.levelEnabled || model.crosshair || model.centerDot || model.aspectGuide != .none)),
+            AnyView(rightTab("闪光控制", icon: "bolt", kind: .flash, scale: k, on: model.flashOn)),
+            AnyView(rightTab("对焦模式", icon: "scope", kind: .focus, scale: k, on: model.focusModeCurrent != "AF-S")),
         ]
     }
 
@@ -669,6 +866,8 @@ struct LandscapeMonitorView: View {
         RailTab(title: title, icon: icon, active: panel == kind || on, medium: true, mediumScale: scale) {
             enlarged = nil
             model.closeExposure()
+            hudSubmenu = false
+            assistSubmenu = nil
             panel = panel == kind ? nil : kind
         }
     }
@@ -679,25 +878,23 @@ struct LandscapeMonitorView: View {
         RailTab(title: title, icon: icon, active: model.editingField == field, medium: true, mediumScale: scale) {
             enlarged = nil
             panel = nil
+            assistSubmenu = nil
             if model.editingField == field { model.closeExposure() } else { model.loadProperty(field) }
         }
     }
 
-    /// White circular shutter key at the rail's 50 % slot, no caption inside; while recording it
-    /// shows a rounded square inside the circle (photo: release; video: start / stop).
-    ///
-    /// Photo mode tracks the press like a body shutter: finger-down releases the first frame at
-    /// once, and keeping the finger down in a continuous drive chains a burst until finger-up.
-    /// Video mode is a tap that toggles recording.
+    /// White circular shutter key at the rail's 50 % slot, no caption inside. Movie mode keeps
+    /// the exact one-tap start/stop recording behavior (red square while recording). In photo
+    /// mode every tap starts one RAW → current LUT → JPEG → Photos job; there is no long press,
+    /// no burst and no monitor-frame capture. While exporting, a spinner replaces the photo icon and only that photo job blocks another exposure.
     private func recKey(outer outerDiameter: CGFloat = 70) -> some View {
         let recording = model.recording == .recording || model.recording == .startAccepted
-        // Photo mode keeps the key enabled during a press so a second press can stop a run in
-        // flight; video and other busy states stay disabled as before.
-        let video = model.videoMode || model.shutterMode != .capture
-        let disabled = !model.connected || model.recording == .stopAccepted || (video && model.busy)
-        let holding = model.burstHolding && !video
-        // Same construction as the iPhone Camera shutter: a 70 pt thin white ring around a
-        // 64 pt solid white disc; video replaces the disc with a red rounded square.
+        let video = model.videoMode
+        let exporting = model.photoExportStage.active && !video
+        let progress = model.photoExportStage.title
+        let disabled = video
+            ? (!model.connected || model.recording == .stopAccepted || model.busy)
+            : (exporting || !model.connected || model.recording == .stopAccepted || model.busy)
         let outer: CGFloat = outerDiameter
         let inner: CGFloat = outer - 6
         let ring: CGFloat = max(2, 3 * outer / 70)
@@ -713,39 +910,21 @@ struct LandscapeMonitorView: View {
                 RoundedRectangle(cornerRadius: stop * 0.2, style: .continuous)
                     .fill(MonitorGlass.red)
                     .frame(width: stop, height: stop)
+            } else if exporting {
+                ProgressView().tint(MonitorUI.cyan).controlSize(.regular)
+                    .accessibilityHidden(true)
             }
         }
         .frame(width: outer, height: outer)
-        .scaleEffect(shutterPressed || holding ? 0.92 : 1)
         .contentShape(Circle())
         .opacity(disabled ? 0.45 : 1)
-        .overlay {
-            // Press in flight: a thin cyan ring so the operator sees it is latched / running.
-            if holding { Circle().stroke(MonitorGlass.cyan.opacity(0.9), lineWidth: 2).frame(width: outer + 4, height: outer + 4) }
-        }
-        .gesture(DragGesture(minimumDistance: 0)
-            .onChanged { _ in
-                guard !disabled, !shutterPressed else { return }
-                shutterPressed = true
-                // Photo: the first frame is released on finger-down. Video: act on release.
-                if !video { model.shutterPressed() }
-            }
-            .onEnded { _ in
-                shutterPressed = false
-                if video {
-                    if !disabled { model.shutterTapped() }
-                } else {
-                    model.shutterReleased()
-                }
-            })
+        .animation(.easeInOut(duration: 0.18), value: exporting)
+        .onTapGesture { if !disabled { model.shutterTapped() } }
         .accessibilityElement()
-        .accessibilityLabel(video ? (recording ? "停止录像" : "开始录像") : (holding ? "停止当前释放" : "拍摄，按住连拍"))
+        .accessibilityLabel(video ? (recording ? "停止录像" : "开始录像") : (exporting ? progress : "拍摄 RAW 照片并保存 LUT 成片"))
         .accessibilityAddTraits(.isButton)
         .accessibilityAction { if !disabled { model.shutterTapped() } }
-        .onDisappear {
-            shutterPressed = false
-            model.shutterReleased()
-        }
+        .onDisappear { /* no held button state to clear */ }
     }
 
     // MARK: - p1-style quick-menu popups
@@ -755,16 +934,29 @@ struct LandscapeMonitorView: View {
     @ViewBuilder
     private func popupContent(_ kind: AssistPanelKind) -> some View {
         switch kind {
-        case .assist: assistPopup
+        case .assist:
+            assistPopup
         case .composition: compositionPopup
         case .aspect: aspectPopup
         case .lut: LutPickerPopup(onClose: { panel = nil })
+        case .flash: flashPopup
+        case .focus: focusPopup
+        case .microphone: microphonePopup
         }
     }
 
     /// 辅助监看: 峰值对焦 / 斑马纹 / 伪色 plus the monitor toggles (HUD, 触控, 闪光灯, 存帧/相册).
     private var assistPopup: some View {
         RightPopupPanel(title: "辅助监看", onClose: { panel = nil }) {
+            PopupOptionRow(title: "HUD 监看", detail: "‹", selected: assistSubmenu == .hud) {
+                assistSubmenu = assistSubmenu == .hud ? nil : .hud
+            }
+            PopupOptionRow(title: "构图辅助", detail: "‹", selected: assistSubmenu == .composition) {
+                assistSubmenu = assistSubmenu == .composition ? nil : .composition
+            }
+            PopupOptionRow(title: "画幅参考", detail: "‹", selected: assistSubmenu == .aspect) {
+                assistSubmenu = assistSubmenu == .aspect ? nil : .aspect
+            }
             PopupOptionRow(title: "峰值对焦", detail: model.peaking ? "开" : "关", on: model.peaking) {
                 model.peaking.toggle()
             }
@@ -789,18 +981,38 @@ struct LandscapeMonitorView: View {
             PopupOptionRow(title: "伪色", detail: model.falseColor ? "开" : "关", on: model.falseColor) {
                 model.falseColor.toggle()
             }
-            PopupOptionRow(title: "HUD 信息条", detail: model.hudEnabled ? "开" : "关", on: model.hudEnabled) {
-                model.hudEnabled.toggle()
-            }
             PopupOptionRow(title: "触控对焦", detail: model.touchEnabled ? "开" : "关", on: model.touchEnabled) {
                 model.touchEnabled.toggle()
             }
-            PopupOptionRow(title: "闪光灯", detail: model.flashOn ? "开" : "关", on: model.flashOn,
-                           enabled: !(model.flashSupported == false || model.flashBusy || model.rapidActive)) {
-                model.toggleFlash()
-            }
             PopupOptionRow(title: "存帧") { model.saveMonitorFrame(includeLut: true) }
             PopupOptionRow(title: "相册") { openPhotoLibrary() }
+        }
+    }
+
+    /// Child card for 辅助监看: sits left of the primary panel. All three former flat popups
+    /// now live here, so the right rail's two removed items are free for flash and focus.
+    @ViewBuilder
+    private func assistSubPanel(_ sub: AssistSubmenu) -> some View {
+        switch sub {
+        case .hud: hudPopup
+        case .composition: compositionPopup
+        case .aspect: aspectPopup
+        }
+    }
+
+    private var hudPopup: some View {
+        RightPopupPanel(title: "HUD 监看", onClose: { panel = nil }) {
+            PopupOptionRow(title: "HUD 总开关", detail: model.hudEnabled ? "开" : "关", on: model.hudEnabled) {
+                model.hudEnabled.toggle()
+            }
+            ForEach([MonitorModel.OverlayItem.topBar, .bottomTiles, .statusBadges, .afBrackets,
+                     .splitHandle, .waveform, .histogram, .storage, .format, .mic]) { item in
+                PopupOptionRow(title: item.title, detail: model.hudShown(item) ? "开" : "关",
+                               on: model.hudShown(item)) {
+                    model.toggleOverlay(item)
+                }
+                .accessibilityHint("独立显示或隐藏\(item.title)")
+            }
         }
     }
 
@@ -833,6 +1045,96 @@ struct LandscapeMonitorView: View {
         }
     }
 
+    /// 闪光控制: ONLY the body-reported flash mode choices. No header, caption, status line,
+    /// readback note, settings explanation or reload row. The rows are the selectable FlashMode
+    /// values (Off, Fill, Slow, Rear, Red-eye, Red-eye slow as advertised). While the camera has
+    /// not answered, a disabled placeholder shows the transient loading state and disappears
+    /// once options arrive.
+    private var flashPopup: some View {
+        RightPopupPanel(title: "", width: 152, onClose: { panel = nil }) {
+            if model.flashChoices.isEmpty {
+                PopupOptionRow(title: model.flashSupported == false ? "—" : "…") { }.disabled(true)
+            } else {
+                ForEach(model.flashChoices) { choice in
+                    PopupOptionRow(title: choice.label, selected: model.flashRaw == choice.raw,
+                                   enabled: !model.flashBusy && model.flashSupported != false) {
+                        model.setFlashMode(choice.raw)
+                    }
+                }
+            }
+        }
+    }
+
+    /// 对焦模式 and 对焦区域 as TWO parallel columns, each with only its own choices. The popup
+    /// width fits both columns side by side inside one Liquid Glass card. Both lists come from
+    /// the camera's writable descriptors for the active photo/movie side: AF-A / AF-C / AF-S /
+    /// MF (and AF-F on movie bodies that offer it), plus Single / Wide-S / Wide-L / Wide-C1 /
+    /// Wide-C2 / Dynamic / Automatic / tracking. No heading, divider, instructions or readback
+    /// messages inside the card. Failed/loading states temporarily
+    /// replace a column with a single unobtrusive dash so no extra phrases are shown.
+    private var focusPopup: some View {
+        RightPopupPanel(title: "", width: 268, onClose: { panel = nil }) {
+            HStack(alignment: .top, spacing: 4) {
+                optionColumn(options: model.focusModeOptions, current: model.focusModeCurrent,
+                             disabled: model.focusControlBusy || !model.connected || !model.focusControlEditable) { label in
+                    model.setFocusChoice(label: label, isArea: false)
+                }
+                    .frame(maxWidth: .infinity)
+                Rectangle().fill(Color.white.opacity(0.10)).frame(width: 1)
+                    .padding(.vertical, 2)
+                optionColumn(options: model.focusAreaOptions, current: model.focusAreaCurrent,
+                             disabled: model.focusControlBusy || !model.connected || !model.focusControlEditable) { label in
+                    model.setFocusChoice(label: label, isArea: true)
+                }
+                    .frame(maxWidth: .infinity)
+            }
+            .padding(.horizontal, 2)
+        }
+    }
+
+    /// One column of plain option buttons (no labels/captions). A vertical ScrollView keeps long
+    /// area lists (up to ~15) reachable while both columns scroll independently. If no camera
+    /// descriptor has answered yet, the column contains just a disabled placeholder dash.
+    @ViewBuilder
+    private func optionColumn(options: [String], current: String?, disabled: Bool,
+                              choose: @escaping (String) -> Void) -> some View {
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(spacing: 2) {
+                if options.isEmpty {
+                    PopupOptionRow(title: "…") { }.disabled(true)
+                } else {
+                    ForEach(options, id: \.self) { option in
+                        PopupOptionRow(title: option, selected: option == current, enabled: !disabled) { choose(option) }
+                    }
+                }
+            }
+            .padding(.vertical, 2)
+        }
+        .frame(maxHeight: 330)
+    }
+
+    /// Microphone settings opened by tapping the 麦克风信息 HUD tile. Controls come from camera
+    /// movie microphone descriptors (movMicrophone/level sensitivity/wind noise) and cycle only
+    /// through advertised choices. Tapping a row commits the next supported value; no fake
+    /// controls appear on bodies that do not expose these properties.
+    private var microphonePopup: some View {
+        RightPopupPanel(title: "麦克风", onClose: { panel = nil }) {
+            if model.micControls.isEmpty {
+                PopupOptionRow(title: model.micControlNotice.isEmpty ? "…" : model.micControlNotice) { }.disabled(true)
+            } else {
+                ForEach(model.micControls) { control in
+                    let current = control.choices.first(where: { $0.raw == control.current })?.label ?? String(control.current)
+                    PopupOptionRow(title: control.label, detail: current, enabled: !model.micControlBusy) {
+                        let idx = control.choices.firstIndex(where: { $0.raw == control.current }) ?? -1
+                        let next = control.choices[(idx + 1) % control.choices.count]
+                        model.setMicControl(control.control, raw: next.raw)
+                    }
+                }
+            }
+        }
+        .onAppear { if model.micControls.isEmpty { model.refreshMicControls() } }
+    }
+
     private func openPhotoLibrary() {
         guard let url = URL(string: "photos-redirect://") else { return }
         UIApplication.shared.open(url, options: [:]) { ok in
@@ -847,6 +1149,9 @@ struct CompositionOverlay: View {
     let rect: CGRect
     let aspect: AspectGuide
     let level: Bool
+    /// Camera virtual-horizon roll / pitch in degrees (LiveViewObject), nil when unavailable.
+    var rollDegrees: Double? = nil
+    var pitchDegrees: Double? = nil
     let crosshair: Bool
     let centerDot: Bool
 
@@ -878,25 +1183,63 @@ struct CompositionOverlay: View {
             if centerDot {
                 lines.addEllipse(in: CGRect(x: r.midX - 2.5, y: r.midY - 2.5, width: 5, height: 5))
             }
-            if level {
-                // Roll indicator: a line across the centre; tilts with the device, green within ±1°.
-                let roll = CompositionOverlay.rollRadians
+            if level, let rollDegrees {
+                // Camera virtual horizon, not the phone's accelerometer. SwiftUI/CG has y growing
+                // downward, so a positive (counter-clockwise) camera roll must reduce y toward the
+                // right. The former positive sin raised the right end instead, visually inverting
+                // left/right tilt. Negating the screen angle fixes both the horizon slope and the
+                // side to which the indicator leans. Green within ±1°; displayed sign is unchanged.
+                let screenRoll = CGFloat(-rollDegrees * .pi / 180)
                 let c = CGPoint(x: r.midX, y: r.midY)
                 let half = min(70, r.width * 0.18)
-                let dx = cos(roll) * half, dy = sin(roll) * half
-                let colour = abs(roll) < 0.01745 ? MonitorUI.live : MonitorUI.warning
+                let dx = cos(screenRoll) * half, dy = sin(screenRoll) * half
+                let colour = abs(rollDegrees) < 1.0 ? MonitorUI.live : MonitorUI.warning
                 var lvl = Path()
                 lvl.move(to: CGPoint(x: c.x - dx, y: c.y - dy)); lvl.addLine(to: CGPoint(x: c.x + dx, y: c.y + dy))
                 ctx.stroke(lvl, with: .color(colour), lineWidth: 2)
                 var gap = Path()
                 gap.addEllipse(in: CGRect(x: c.x - 4, y: c.y - 4, width: 8, height: 8))
-                ctx.fill(gap, with: .color(Color.black.opacity(0.6)))
+                ctx.fill(gap, with: .color(Color.black.opacity(0.35)))
+                gap.addEllipse(in: CGRect(x: c.x - 2.5, y: c.y - 2.5, width: 5, height: 5))
+                ctx.fill(gap, with: .color(colour))
+                if let pitchDegrees {
+                    let label = Text("\(String(format: "%+.0f°", rollDegrees))  ·  俯仰 \(String(format: "%+.0f°", pitchDegrees))")
+                        .font(.system(size: 10, weight: .semibold, design: .rounded)).monospacedDigit()
+                        .foregroundColor(colour)
+                    // Canvas text bypasses TextRenderer, so draw a black glyph outline here too.
+                    let p = CGPoint(x: c.x, y: c.y + 14)
+                    var ink = label
+                    ink = ink.foregroundColor(.black)
+                    for t in [(-0.5, 0.0), (0.5, 0.0), (0.0, -0.5), (0.0, 0.5),
+                              (-0.35, -0.35), (0.35, -0.35), (-0.35, 0.35), (0.35, 0.35)] {
+                        ctx.draw(ink, at: CGPoint(x: p.x + t.0, y: p.y + t.1))
+                    }
+                    ctx.draw(label, at: p)
+                }
+            } else if level {
+                let label = Text(verbatim: "相机未提供水平仪数据")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.78))
+                let p = CGPoint(x: r.midX, y: r.midY + 14)
+                let ink = label.foregroundColor(.black)
+                for t in [(-0.5, 0.0), (0.5, 0.0), (0.0, -0.5), (0.0, 0.5),
+                          (-0.35, -0.35), (0.35, -0.35), (-0.35, 0.35), (0.35, 0.35)] {
+                    ctx.draw(ink, at: CGPoint(x: p.x + t.0, y: p.y + t.1))
+                }
+                ctx.draw(label, at: p)
             }
             if crosshair || centerDot { ctx.stroke(lines, with: .color(stroke), lineWidth: 1.2) }
         }
         .allowsHitTesting(false)
     }
 
-    /// Device roll (radians) from the last motion sample; 0 when no motion data is available.
-    static var rollRadians: CGFloat = 0
+}
+
+/// Camera sound-indicator zone colours, matching OpenCine `MonitorAudioMeter`.
+private enum CameraAudioMeterColour {
+    static func colour(decibels: Double) -> Color {
+        if decibels >= -6 { return Color(red: 1, green: 92 / 255, blue: 82 / 255) }
+        if decibels >= -18 { return Color(red: 245 / 255, green: 208 / 255, blue: 82 / 255) }
+        return Color(red: 86 / 255, green: 235 / 255, blue: 132 / 255).opacity(0.9)
+    }
 }

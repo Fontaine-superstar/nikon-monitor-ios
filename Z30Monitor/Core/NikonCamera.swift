@@ -15,12 +15,6 @@ public final class NikonCamera {
     private var eventsSupported: Bool
     private var controlMode = false
     private var bodyModeRequested = false
-    /// Remote-mode burst bracket state (OpenCine `setStillBurstBracket`): while held the body
-    /// keeps the host-set BurstNumber ceiling and a continuous release stays latched until
-    /// TerminateCapture.
-    private var burstBracketActive = false
-    private var burstBracketSavedNumber: Int64?
-    private var burstBracketPreviousControlMode = false
     private var originalAppMode: Int64?
     private var extendedLive: Bool
     public private(set) var recording = Recording.unknown
@@ -101,16 +95,42 @@ public final class NikonCamera {
     public func startLive(remoteControl: Bool) throws {
         if !extendedLive { try require(Ptp.LIVE_IMAGE) }
         try require(Ptp.LIVE_START)
-        if supports(Ptp.CAMERA_MODE) && (remoteControl ? !controlMode : !bodyModeRequested) {
+        // A video-mode lever changes the handshake: the camera needs remote control mode for
+        // LiveView even though initial app-mode and photo playback prefer PC mode. Probe the lever
+        // before CAMERA_MODE [0], so opening while in video never requests stills mode. Unknown
+        // signals keep the existing path; an explicit remote control request wins.
+        var useRemote = remoteControl
+        if !remoteControl && (properties.contains(Ptp.Props.liveViewSelector) || properties.contains(Ptp.MOVIE_PROHIBIT)) {
+            // Also check on a manual retry after a previous remote start: `controlMode` being
+            // true must not make us fall back into CAMERA_MODE[0] while the lever is at movie.
+            // Mode probes are optional for older bodies whose advertised set omits them. Photo
+            // mode keeps its existing handshake untouched when these properties aren't reported.
+            let modeSignal = rawPropertyValue(Ptp.Props.liveViewSelector)
+            let prohibitSignal = rawPropertyValue(Ptp.MOVIE_PROHIBIT)
+            if NikonCamera.needsRemoteFallback(selector: modeSignal, movieProhibit: prohibitSignal,
+                                               remoteControlRequested: false) {
+                useRemote = true
+                log("监看：视频模式需远程控制，跳过保留机身/PC 模式请求")
+            }
+        }
+        if supports(Ptp.CAMERA_MODE) && (useRemote ? !controlMode : !bodyModeRequested) {
             if recording != .unknown && recording != .stopped {
                 throw PtpSession.Failure.io("请先在机身结束录像，再切换监看控制方式")
             }
-            let mode = try session.call(Ptp.CAMERA_MODE, [remoteControl ? 1 : 0])
-            if !remoteControl && controlMode { _ = try mode.requireOk() }
-            if mode.code != 0xA003 && (mode.code != 0x2005 || remoteControl) { _ = try mode.requireOk() }
-            controlMode = remoteControl
-            bodyModeRequested = !remoteControl
-            log(remoteControl ? "监看：请求远程控制" : "监看：请求保留机身控制")
+            var mode = try session.call(Ptp.CAMERA_MODE, [useRemote ? 1 : 0])
+            // Older bodies can refuse PC-camera mode while their lever is at movie. Try the
+            // reference remote mode instead of leaving connection stuck on a quiet retry.
+            if !useRemote, mode.code == 0xA003 || mode.code == Ptp.BUSY {
+                useRemote = true
+                let remote = try session.call(Ptp.CAMERA_MODE, [1])
+                if remote.code == Ptp.OK || remote.code == Ptp.BUSY { mode = remote }
+                log("监看：保留机身模式被拒，改用远程控制模式 \(Ptp.hex(remote.code))")
+            }
+            if !useRemote && controlMode { _ = try mode.requireOk() }
+            if mode.code != 0xA003 && (mode.code != 0x2005 || useRemote) { _ = try mode.requireOk() }
+            controlMode = useRemote
+            bodyModeRequested = !useRemote
+            log(useRemote ? "监看：请求远程控制" : "监看：请求保留机身控制")
         }
         // LiveViewProhibitionCondition (0xD1A4, OpenCine `NikonLiveViewProhibition`): bit 15
         // "shooting in progress" clears by itself; wait up to ~2 s before refusing (40 × 50 ms).
@@ -173,12 +193,62 @@ public final class NikonCamera {
 
     // MARK: - Focus / capture / movie
 
-    public func focusAt(x: Int, y: Int) throws {
+    /// How many ChangeAfArea attempts may be refused busy before a tap is reported failed.
+    /// OpenCine `NativeCameraSession.changeAfArea`: four attempts, settle DeviceReady between
+    /// them. A body that is still finishing a previous AF drive or release answers DeviceBusy
+    /// for a beat; retrying makes the tap land instead of being silently dropped.
+    public static let focusAreaAttempts = 4
+    public static let focusRetryDelay: TimeInterval = 0.12
+
+    /// Moves the AF area and focuses, following OpenCine `NativeCameraSession.changeAfArea`.
+    /// `driveAF` follows `StillCapturePolicy.focusPointNeedsAutofocusDrive` (auto style): drive
+    /// when the mode is AF-S / AF-A or unknown, do not send an extra half-press while a
+    /// continuous AF-C / AF-F loop already chases the moved point, and never drive in MF.
+    /// 3D tracking / subject tracking latch from the same ChangeAfArea call; no StartTracking
+    /// command is sent by either app.
+    public func focusAt(x: Int, y: Int, driveAF: Bool? = nil) throws {
         if !liveRequested { throw PtpSession.Failure.io("相机未进入实时取景") }
         try require(Ptp.CHANGE_AF_AREA)
         try require(Ptp.AF)
-        _ = try session.call(Ptp.CHANGE_AF_AREA, [UInt32(x), UInt32(y)]).requireOk()
-        try autofocus()
+        var lastBusy: UInt16 = Ptp.BUSY
+        for attempt in 0..<NikonCamera.focusAreaAttempts {
+            let reply = try session.call(Ptp.CHANGE_AF_AREA, [UInt32(x), UInt32(y)])
+            if reply.code == Ptp.OK { lastBusy = Ptp.OK; break }
+            lastBusy = reply.code
+            guard reply.code == Ptp.BUSY || reply.code == 0xA004,
+                  attempt < NikonCamera.focusAreaAttempts - 1 else {
+                _ = try reply.requireOk()
+                return
+            }
+            // Busy is often a drive whose end nobody has read back yet: read it once, then wait.
+            if attempt == 0, readySupported {
+                _ = try? session.call(Ptp.READY)
+            }
+            Thread.sleep(forTimeInterval: NikonCamera.focusRetryDelay)
+        }
+        guard lastBusy == Ptp.OK else { throw PtpSession.Failure.io("相机持续忙碌，未能移动对焦点") }
+        // Moving the point alone never focuses: drive AF like a half-press. The result of the AF
+        // drive is confirmed by the header's focus state; a still-busy timeout is not a lost tap.
+        let shouldDrive: Bool
+        if let driveAF { shouldDrive = driveAF } else { shouldDrive = shouldDriveAFAtPoint() }
+        if shouldDrive { _ = try? autofocus() }
+    }
+
+    /// Active-side focus mode → OpenCine's auto touch-focus policy. Uses the camera's own
+    /// properties (movie focus mode in video, stills mode otherwise); unknown mode drives AF,
+    /// as the reference does for photography.
+    private func shouldDriveAFAtPoint() -> Bool {
+        // The active side's focus mode, same codes the readout and its picker use.
+        let selector = rawPropertyValue(Ptp.Props.liveViewSelector)
+        let useMovie = selector == 1
+        let code: UInt16 = useMovie ? CameraReadout.focus.code(movie: true) : CameraReadout.focus.code(movie: false)
+        // OpenCine's auto policy: with an unknown focus mode assume photography and drive AF;
+        // while in movie mode an unreadable mode does not add a one-shot drive.
+        guard let raw = rawPropertyValue(code) else { return !useMovie }
+        switch CameraReadout.focusModeLabel(raw, movie: useMovie) {
+        case "MF", "AF-C", "AF-F": return false
+        default: return true
+        }
     }
 
     public func autofocus() throws {
@@ -224,74 +294,10 @@ public final class NikonCamera {
         }
     }
 
-    /// Ends a running burst / bulb exposure (Error ignored: already-terminated or unsupported).
+    /// Ends a running bulb exposure (Error ignored: already-terminated or unsupported).
+    /// Photo shutter no longer runs a continuous burst, so no bracket is opened or left behind.
     public func terminateCapture() {
         _ = try? session.call(Ptp.TERMINATE_CAPTURE, [0, 0])
-    }
-
-    /// Opens the continuous-burst remote-mode bracket, mirroring OpenCine
-    /// `setStillBurstBracket(active: true)`: `ChangeCameraMode [1]` (remote) followed by
-    /// `BurstNumber (0x5018) = 65535`. Host-set capture values (the burst ceiling) only persist
-    /// in remote mode; without this bracket every remote release in a continuous drive snaps back
-    /// to a single frame. Returns false (and changes nothing) when the body refuses the mode
-    /// change, e.g. while a release / AF is still settling — the caller then fires the run anyway.
-    @discardableResult
-    public func beginBurstBracket() throws -> Bool {
-        if burstBracketActive { return true }
-        guard supports(Ptp.CAMERA_MODE) else { return false }
-        burstBracketPreviousControlMode = controlMode
-        let reply = try session.call(Ptp.CAMERA_MODE, [1])
-        guard reply.code == Ptp.OK else {
-            log("连拍: 进入远程模式被拒 \(Ptp.hex(reply.code))，跳过连拍上限")
-            return false
-        }
-        burstBracketActive = true
-        controlMode = true
-        bodyModeRequested = false
-        if let saved = rawPropertyValue(0x5018) { burstBracketSavedNumber = saved }
-        guard let desc = try? describe(0x5018), desc.writable else {
-            log("连拍: BurstNumber(0x5018) 不可写，使用机身当前上限")
-            return true
-        }
-        let bytes = try Ptp.scalarBytes(desc.type, 0xFFFF)
-        for attempt in 0..<3 {
-            let r = try session.send(Ptp.SET_PROP, bytes, [0x5018])
-            if r.code == Ptp.OK {
-                log("连拍: BurstNumber 上限 65535（原值 \(burstBracketSavedNumber.map(String.init) ?? "—")）")
-                return true
-            }
-            if (r.code == Ptp.BUSY || r.code == 0xA004) && attempt < 2 {
-                Thread.sleep(forTimeInterval: 0.08)
-                continue
-            }
-            log("连拍: BurstNumber 上限写入被拒 \(Ptp.hex(r.code))，使用机身当前上限")
-            return true
-        }
-        return true
-    }
-
-    /// Closes the burst bracket (OpenCine `setStillBurstBracket(active: false)`): restores the
-    /// body's previous BurstNumber and returns to the control mode live view had before the
-    /// bracket — PC-camera mode (0) when the monitor keeps body control, remote (1) otherwise.
-    /// A refusal here is tolerated: the release may still be settling.
-    public func endBurstBracket() {
-        guard burstBracketActive else { return }
-        if let saved = burstBracketSavedNumber, let desc = try? describe(0x5018), desc.writable,
-           let bytes = try? Ptp.scalarBytes(desc.type, saved) {
-            _ = try? session.send(Ptp.SET_PROP, bytes, [0x5018])
-        }
-        burstBracketSavedNumber = nil
-        if supports(Ptp.CAMERA_MODE) {
-            let target: UInt32 = burstBracketPreviousControlMode ? 1 : 0
-            let r = (try? session.call(Ptp.CAMERA_MODE, [target])) ?? nil
-            if let r, r.code != Ptp.OK {
-                log("连拍: 恢复控制模式 \(target) 被拒 \(Ptp.hex(r.code))")
-            } else {
-                controlMode = burstBracketPreviousControlMode
-                bodyModeRequested = !burstBracketPreviousControlMode
-            }
-        }
-        burstBracketActive = false
     }
 
     public func startMovie() throws {
@@ -335,24 +341,6 @@ public final class NikonCamera {
         liveRequested = false
     }
 
-    public func prepareProtectedTransfer() throws {
-        try require(Ptp.GET_HANDLES)
-        try require(Ptp.GET_OBJECT_INFO)
-        if !supports(Ptp.GET_PARTIAL_OBJECT) && !supports(Ptp.GET_PARTIAL_OBJECT_EX) { try require(Ptp.GET_OBJECT) }
-        if recording != .unknown && recording != .stopped {
-            throw PtpSession.Failure.io("请在机身确认录像已结束，再开启速传")
-        }
-        if liveRequested {
-            try endLive()
-            try waitReady()
-        }
-        if controlMode {
-            _ = try session.call(Ptp.CAMERA_MODE, [0]).requireOk()
-            controlMode = false
-            bodyModeRequested = true
-        }
-    }
-
     // MARK: - Objects
 
     /// `storage` selects the card (slot) to list; the default 0xFFFFFFFF lists every object on
@@ -389,6 +377,39 @@ public final class NikonCamera {
         try require(Ptp.GET_OBJECT)
         if size > 0xFFFFFFFF - 12 { throw PtpSession.Failure.io("相机未接受大文件分块传输") }
         try session.receiveObject(media.handle, size, { output(Array($0)) })
+    }
+
+    /// Copies only one byte range from a camera object (`offset` ... `offset+length-1`).
+    /// Used for a NEF/NRW embedded JPEG preview: the TIFF directories point to the preview,
+    /// so a whole-RAW transfer is unnecessary. Falls back to a whole-object copy when the body
+    /// does not offer partial reads (the caller can still slice the result). Returns the bytes
+    /// actually received (may be shorter only if the camera ended the object at `length`).
+    public func copyMediaRange(_ media: Ptp.ObjectInfo, offset: UInt32, length: UInt32,
+                               _ output: @escaping ([UInt8]) -> Void) throws {
+        guard media.mimeType != nil, length > 0 else { throw PtpSession.Failure.io("文件范围无效") }
+        if supports(Ptp.GET_PARTIAL_OBJECT) || supports(Ptp.GET_PARTIAL_OBJECT_EX) {
+            let extended = !supports(Ptp.GET_PARTIAL_OBJECT) && supports(Ptp.GET_PARTIAL_OBJECT_EX)
+            var remaining = Int64(length)
+            var at = Int64(offset)
+            while remaining > 0 {
+                let count = Int(min(remaining, 1024 * 1024))
+                let reply: PtpSession.Reply
+                if extended {
+                    reply = try session.call(Ptp.GET_PARTIAL_OBJECT_EX,
+                        [media.handle, UInt32(truncatingIfNeeded: at), UInt32(truncatingIfNeeded: at >> 32),
+                         UInt32(count), 0])
+                } else {
+                    reply = try session.call(Ptp.GET_PARTIAL_OBJECT,
+                        [media.handle, UInt32(truncatingIfNeeded: at), UInt32(count)])
+                }
+                if at == Int64(offset), reply.code == 0x2005 || reply.code == 0x201D { break }
+                let bytes = try reply.requireOk().data
+                if bytes.count > count { throw PtpSession.Failure.io("相机返回的文件分块长度异常") }
+                if bytes.isEmpty { break }
+                output(bytes)
+                at += Int64(bytes.count); remaining -= Int64(bytes.count)
+            }
+        }
     }
 
     private func extendedObjectSize(_ handle: UInt32) throws -> Int64 {
@@ -607,11 +628,51 @@ public final class NikonCamera {
 
     public var flashSettingAvailable: Bool { properties.contains(Ptp.PROP_FLASH_MODE) }
 
+    /// One flash mode offered by the body's FlashMode descriptor (0x500C).
+    public struct FlashChoice: Equatable, Identifiable {
+        public let raw: Int64
+        public let label: String
+        public var id: Int64 { raw }
+        public var isOn: Bool { NikonCamera.flashOn(raw) }
+    }
+
+    /// Labels follow OpenCine `PTPCameraPropertyDecoders.flashMode`: 0x0002 Off, 0x0004 Red-eye,
+    /// 0x8010 Fill, 0x8011 Slow, 0x8012 Rear, 0x8013 Red-eye slow. Unknown body codes remain
+    /// selectable with their hex value rather than being mapped to the wrong mode.
+    public static func flashModeLabel(_ value: Int64) -> String {
+        switch UInt16(truncatingIfNeeded: value) {
+        case 0x0002: return "关闭"
+        case 0x0004: return "防红眼"
+        case 0x8010: return "补充闪光"
+        case 0x8011: return "慢速同步"
+        case 0x8012: return "后帘同步"
+        case 0x8013: return "防红眼慢速同步"
+        case 0x0001: return "自动闪光"
+        default: return "机身模式 \(Ptp.hex(UInt16(truncatingIfNeeded: value)))"
+        }
+    }
+
     /// Current FlashMode property: `on` whenever the mode is anything other than "flash off"
     /// (0x0002); `writable` only when the body offers selectable flash modes right now.
     public func flashState() throws -> (on: Bool, writable: Bool) {
         let p = try describe(Ptp.PROP_FLASH_MODE)
         return (NikonCamera.flashOn(p.value), p.writable && !p.selectableValues().isEmpty)
+    }
+
+    /// Full body-reported flash mode descriptor: current raw value, writable, and every mode the
+    /// body actually offers. This is the data behind the standalone Settings flash picker.
+    public func flashDetails() throws -> (current: Int64, writable: Bool, choices: [FlashChoice]) {
+        let p = try describe(Ptp.PROP_FLASH_MODE)
+        let raw = p.selectableValues()
+        return (p.value, p.writable && !raw.isEmpty,
+                raw.map { FlashChoice(raw: $0, label: NikonCamera.flashModeLabel($0)) })
+    }
+
+    /// Writes one exact mode reported by `flashDetails`. No locally invented mode is ever sent.
+    public func setFlashMode(_ raw: Int64) throws {
+        let p = try describe(Ptp.PROP_FLASH_MODE)
+        guard p.accepts(raw) else { throw PtpSession.Failure.io("机身当前不允许该闪光模式") }
+        try setProperty(p, raw)
     }
 
     /// Turns the flash on (front-curtain fill 0x8010 when offered, otherwise auto 0x0001 — the
@@ -658,6 +719,16 @@ public final class NikonCamera {
     /// Decides photo vs movie from the raw signals. LiveViewSelector is the direct lever state;
     /// MovieProhibit bit 13 is the camera's own "live view selector is not movie" condition and
     /// wins when the two disagree (a selector that reads 0 in controller mode is stale).
+    /// Body can start preview in video mode only in the controller/remote camera mode (0x90C2).
+    /// OpenCine `NikonPropertyBootstrap` intentionally restores PC camera mode only for stills;
+    /// `NativeCameraSession.holdRemoteMode` owns host values while movie is active. A video-mode
+    /// camera must therefore be allowed to switch from the connection-time PC mode before
+    /// StartLiveView. Keep the mode request after a first live-view refusal as a fallback.
+    public static func needsRemoteFallback(selector: Int64?, movieProhibit: Int64?, remoteControlRequested: Bool) -> Bool {
+        if remoteControlRequested { return false }
+        return interpretMode(selector: selector, movieProhibit: movieProhibit)?.movie == true
+    }
+
     public static func interpretMode(selector: Int64?, movieProhibit: Int64?) -> (movie: Bool, source: String)? {
         let selectorValid = selector == 0 || selector == 1
         let leverAtMovie: Bool? = movieProhibit.map { ($0 & (1 << 13)) == 0 }
@@ -926,6 +997,37 @@ public final class NikonCamera {
         var v: Int64 = 0
         for i in 0..<r.data.count { v |= Int64(r.data[i]) << (8 * i) }
         return v
+    }
+
+    /// Reads and decodes a 4-byte extended Nikon property descriptor (GetDevicePropDescEx 0x943A).
+    /// Only a valid descriptor that names the requested property is accepted. Used for the
+    /// movie microphone input sensitivity (0x0001D070), which PIMA's 16-bit property API cannot
+    /// address. The resulting values/choices drive a camera-reported picker.
+    public func describeExtended(_ code: UInt32) throws -> Ptp.ExtendedProperty {
+        let reply = try session.call(Ptp.Opcodes.getPropDescEx, [code])
+        let data = try reply.requireOk().data
+        return try Ptp.ExtendedProperty(data, code: code)
+    }
+
+    /// Writes a 4-byte extended Nikon property with SetDevicePropValueEx (0x943C), after
+    /// refreshing its descriptor and checking the advertised enum/range. This is the matching
+    /// write path for properties read with `describeExtended` (OpenCine NativeCameraSession).
+    public func setExtendedProperty(_ code: UInt32, _ value: Int64) throws {
+        let descriptor = try describeExtended(code)
+        guard descriptor.writable else { throw PtpSession.Failure.io("机身报告该属性只读") }
+        guard descriptor.choices.isEmpty || descriptor.choices.contains(value) else {
+            throw PtpSession.Failure.io("机身未提供该值")
+        }
+        // Scalar width in the descriptor (normally 1 byte for mic sensitivity).
+        let bytes = try Ptp.scalarBytes(descriptor.type, value)
+        let reply = try session.send(Ptp.Opcodes.setPropValueEx, bytes, [code])
+        if reply.code == Ptp.BUSY || reply.code == 0xA004 {
+            Thread.sleep(forTimeInterval: 0.12)
+            let retry = try session.send(Ptp.Opcodes.setPropValueEx, bytes, [code])
+            _ = try retry.requireOk()
+        } else {
+            _ = try reply.requireOk()
+        }
     }
 
     /// Tone mode names / colour space per the Z5II manual: SDR → Rec.709 (BT.709), N-Log →

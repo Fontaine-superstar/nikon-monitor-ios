@@ -90,6 +90,9 @@ struct FrameOverlay: View {
     let falseColor: Bool
     let splitVisible: Bool
     @Binding var splitPos: Float
+    /// False while a right-side menu is open: HUD annotations (AF bracket / split handle /
+    /// false-colour legend) hide, while composition guides (grid / aspect / horizon) remain.
+    var hudVisible: Bool = true
     let onSplitFinished: () -> Void
 
     private static let falseColors: [Color] = [Color(hex: 0x752BC7), Color(hex: 0x297DDB), Color(hex: 0x30C270),
@@ -114,8 +117,8 @@ struct FrameOverlay: View {
                     }
                 }
                 if let g = geometry, focusVisible { afBrackets(g, in: rect, mirror: mirror) }
-                if splitVisible { splitHandle(in: rect) }
-                if falseColor { falseColorScale(in: rect) }
+                if splitVisible && hudVisible { splitHandle(in: rect) }
+                if falseColor && hudVisible { falseColorScale(in: rect) }
             }
         }
     }
@@ -159,7 +162,7 @@ struct FrameOverlay: View {
                 .stroke(.black.opacity(0.4), lineWidth: 2.6)
             Path { p in p.move(to: CGPoint(x: x, y: rect.minY)); p.addLine(to: CGPoint(x: x, y: rect.maxY)) }
                 .stroke(MonitorUI.gold.opacity(0.9), lineWidth: 1.2)
-            Capsule().fill(Color(hex: 0x11141C).opacity(0.8))
+            Capsule().fill(Color(hex: 0x11141C).opacity(0.5))
                 .overlay(Capsule().stroke(MonitorUI.gold, lineWidth: 1.3))
                 .overlay(Text("∥").font(.system(size: 11, weight: .bold)).foregroundColor(MonitorUI.gold))
                 .frame(width: 21, height: 36).position(x: x, y: cy)
@@ -167,12 +170,12 @@ struct FrameOverlay: View {
                 Text("原画").font(.system(size: 9.5, weight: .bold)).foregroundColor(MonitorUI.text)
                     .padding(.horizontal, 7).padding(.vertical, 3)
                     .background(RoundedRectangle(cornerRadius: 9).fill(Color(hex: 0x0E1117).opacity(0.7))
-                        .overlay(RoundedRectangle(cornerRadius: 9).stroke(MonitorUI.borderSubtle, lineWidth: 0.8)))
+                        .overlay(RoundedRectangle(cornerRadius: 9).stroke(MonitorUI.borderSubtle, lineWidth: 0.5)))
                     .position(x: x - 23, y: rect.minY + 23)
                 Text("LUT").font(.system(size: 9.5, weight: .bold)).foregroundColor(MonitorUI.gold)
                     .padding(.horizontal, 10).padding(.vertical, 3)
                     .background(RoundedRectangle(cornerRadius: 9).fill(Color(hex: 0x0E1117).opacity(0.7))
-                        .overlay(RoundedRectangle(cornerRadius: 9).stroke(MonitorUI.borderSubtle, lineWidth: 0.8)))
+                        .overlay(RoundedRectangle(cornerRadius: 9).stroke(MonitorUI.borderSubtle, lineWidth: 0.5)))
                     .position(x: x + 23, y: rect.minY + 23)
             }
         }
@@ -241,7 +244,7 @@ struct ScopePlotView: View {
                 let y = size.height * CGFloat(i) / 4
                 grid.move(to: CGPoint(x: 0, y: y)); grid.addLine(to: CGPoint(x: size.width, y: y))
             }
-            ctx.stroke(grid, with: .color(Color(hex: 0x8A9BB0).opacity(0.25)), lineWidth: 0.8)
+            ctx.stroke(grid, with: .color(Color(hex: 0x8A9BB0).opacity(0.25)), lineWidth: 0.5)
             if let image = snapshot.waveformImage {
                 ctx.drawLayer { layer in
                     layer.blendMode = .plusLighter
@@ -333,7 +336,7 @@ struct ScopeWidget: View {
                     .font(.system(size: 8, weight: .bold)).foregroundColor(MonitorUI.secondaryText)
             }
             ZStack {
-                RoundedRectangle(cornerRadius: 6).fill(Color(hex: 0x0A0D12).opacity(0.9))
+                // No dark plot plate: the trace sits directly on the native glass.
                 if let kind, let s = snapshot, hasData(kind, s) {
                     ScopePlotView(snapshot: s, kind: kind).padding(2)
                 } else {
@@ -347,8 +350,8 @@ struct ScopeWidget: View {
             .clipShape(RoundedRectangle(cornerRadius: 6))
         }
         .padding(.horizontal, 7).padding(.vertical, 6)
-        .background(RoundedRectangle(cornerRadius: 11).fill(Color(hex: 0x0D1016).opacity(0.82))
-            .overlay(RoundedRectangle(cornerRadius: 11).stroke(kind == nil ? MonitorUI.borderSubtle.opacity(0.7) : MonitorUI.cyan.opacity(0.5), lineWidth: 1)))
+        .liquidGlass(cornerRadius: 11)
+        .overlay(RoundedRectangle(cornerRadius: 11).stroke(kind == nil ? MonitorUI.borderSubtle.opacity(0.7) : MonitorUI.cyan.opacity(0.5), lineWidth: 1))
         .contentShape(RoundedRectangle(cornerRadius: 11))
         .onTapGesture(perform: onTap)
         .onLongPressGesture(minimumDuration: 0.35, perform: onLongPress)
@@ -361,9 +364,10 @@ struct ScopeWidget: View {
     }
 }
 
-/// Long-press enlarged scope. The panel background is fully transparent: no dimming backdrop and
-/// no filled card — only the axes, dashed yellow grid, plots and labels are drawn over the live
-/// picture. Tapping anywhere outside the panel or the top-right × closes it.
+/// Tap-to-open enlarged scope. The plot itself has a native Liquid Glass surface applied ONLY
+/// to the card VStack; the outer ZStack/clear hit area is NOT glass. This distinction matters:
+/// `.liquidGlass` on a view that has a flexible/clear outer layer can size its glassEffect to
+/// the whole display's proposal, creating the former nearly full-screen outer halo.
 struct EnlargedScopeView: View {
     let kind: ScopeKind
     let snapshot: ScopeAnalyzer.Snapshot?
@@ -374,48 +378,59 @@ struct EnlargedScopeView: View {
             Color.clear.ignoresSafeArea()
                 .contentShape(Rectangle())
                 .onTapGesture(perform: onClose)
-            VStack(spacing: 0) {
-                HStack(spacing: 8) {
-                    Text(kind == .histogram ? "直方图 · Rec.709" : "波形图 · RGB")
-                        .font(.system(size: 13, weight: .bold)).foregroundColor(.white)
-                        .shadow(color: .black.opacity(0.9), radius: 2, y: 1)
-                    if kind == .waveform {
-                        HStack(spacing: 3) {
-                            Text("R").foregroundColor(Color(hex: 0xFF453A))
-                            Text("G").foregroundColor(Color(hex: 0x32D74B))
-                            Text("B").foregroundColor(Color(hex: 0x0A84FF))
-                        }
-                        .font(.system(size: 11, weight: .heavy))
-                        .shadow(color: .black.opacity(0.9), radius: 2, y: 1)
-                    }
-                    Spacer(minLength: 8)
-                    Button(action: onClose) {
-                        Image(systemName: "xmark").font(.system(size: 11, weight: .bold)).foregroundColor(.white)
-                            .frame(width: 30, height: 30)
-                            .background(Circle().fill(Color.black.opacity(0.42)))
-                            .overlay(Circle().stroke(Color.white.opacity(0.4), lineWidth: 1))
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("关闭放大的\(kind.title)")
-                }
-                .padding(.bottom, 4)
-                if let s = snapshot, available(s) {
-                    switch kind {
-                    case .histogram: EnlargedHistogramView(snapshot: s)
-                    case .waveform: EnlargedWaveformView(snapshot: s)
-                    }
-                } else {
-                    Text("等待画面…")
-                        .font(.system(size: 12, weight: .medium)).foregroundColor(.white)
-                        .shadow(color: .black.opacity(0.9), radius: 2, y: 1)
-                        .frame(maxWidth: .infinity).frame(height: 170)
-                }
-            }
-            .padding(.horizontal, 12).padding(.vertical, 8)
-            .frame(maxWidth: 364)
-            .padding(.horizontal, 8)
+                .accessibilityHidden(true)
+            card
+                .frame(maxWidth: 364)
         }
+    }
+
+    /// Local, bounded glass only around visible chart + header. No extra transparent rim.
+    private var card: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Text(kind == .histogram ? "直方图 · Rec.709" : "波形图 · RGB")
+                    .font(.system(size: 13, weight: .bold)).foregroundColor(.white)
+                    .shadow(color: .black.opacity(0.9), radius: 2, y: 1)
+                if kind == .waveform {
+                    HStack(spacing: 3) {
+                        Text("R").foregroundColor(Color(hex: 0xFF453A))
+                        Text("G").foregroundColor(Color(hex: 0x32D74B))
+                        Text("B").foregroundColor(Color(hex: 0x0A84FF))
+                    }
+                    .font(.system(size: 11, weight: .heavy))
+                    .shadow(color: .black.opacity(0.9), radius: 2, y: 1)
+                }
+                Spacer(minLength: 8)
+                Button(action: onClose) {
+                    Image(systemName: "xmark").font(.system(size: 11, weight: .bold)).foregroundColor(.white)
+                        .frame(width: 30, height: 30)
+                        .background(Circle().fill(Color.black.opacity(0.42)))
+                        .overlay(Circle().stroke(Color.white.opacity(0.4), lineWidth: 1))
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭放大的\(kind.title)")
+            }
+            .padding(.bottom, 4)
+            if let s = snapshot, available(s) {
+                switch kind {
+                case .histogram: EnlargedHistogramView(snapshot: s)
+                case .waveform: EnlargedWaveformView(snapshot: s)
+                }
+            } else {
+                Text("等待画面…")
+                    .font(.system(size: 12, weight: .medium)).foregroundColor(.white)
+                    .shadow(color: .black.opacity(0.9), radius: 2, y: 1)
+                    .frame(maxWidth: .infinity).frame(height: 170)
+            }
+        }
+        // 8/6 pt compact insets: the old extra 14/8 pt outer rim and 8 pt horizontal padding
+        // enlarged the empty glass halo without enlarging the plot. Native glass is local to
+        // this bounded VStack, with all content constrained to the same card bounds.
+        .padding(.horizontal, 8).padding(.vertical, 6)
+        .liquidGlass(tint: MonitorGlass.rail.opacity(0.22), cornerRadius: 18)
+        .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .onTapGesture { } // inside taps do not dismiss via the clear outside hit target
     }
 
     private func available(_ s: ScopeAnalyzer.Snapshot) -> Bool {
@@ -492,7 +507,7 @@ struct EnlargedWaveformView: View {
                         let y = h * CGFloat(i) / 4
                         horiz.move(to: CGPoint(x: 0, y: y)); horiz.addLine(to: CGPoint(x: w, y: y))
                     }
-                    ctx.stroke(horiz, with: .color(.white.opacity(0.3)), lineWidth: 0.8)
+                    ctx.stroke(horiz, with: .color(.white.opacity(0.3)), lineWidth: 0.5)
                     var grid = Path()
                     for i in 1...10 {
                         let x = w * CGFloat(i) / 10
@@ -515,12 +530,16 @@ struct EnlargedWaveformView: View {
                 // IRE labels on top of the trace, pinned inside the left edge.
                 Canvas { ctx, size in
                     let h = size.height
-                    var labels = ctx
-                    labels.addFilter(.shadow(color: .black.opacity(0.9), radius: 1.5, y: 0.5))
                     for (i, label) in ["100", "75", "50", "25", "0"].enumerated() {
                         let y = h * CGFloat(i) / 4
-                        labels.draw(Text(label).font(.system(size: 8, weight: .semibold)).foregroundColor(.white.opacity(0.9)),
-                                    at: CGPoint(x: 3, y: min(max(7, y), h - 7)), anchor: .leading)
+                        let point = CGPoint(x: 3, y: min(max(7, y), h - 7))
+                        let ink = Text(label).font(.system(size: 8, weight: .semibold)).foregroundColor(.black)
+                        for t in [(-0.5, 0.0), (0.5, 0.0), (0.0, -0.5), (0.0, 0.5),
+                                  (-0.35, -0.35), (0.35, -0.35), (-0.35, 0.35), (0.35, 0.35)] {
+                            ctx.draw(ink, at: CGPoint(x: point.x + t.0, y: point.y + t.1), anchor: .leading)
+                        }
+                        ctx.draw(Text(label).font(.system(size: 8, weight: .semibold)).foregroundColor(.white.opacity(0.9)),
+                                 at: point, anchor: .leading)
                     }
                 }
             }
@@ -545,7 +564,6 @@ private struct ScopeAxisRow: View {
                 var layer = ctx
                 layer.addFilter(.shadow(color: .black.opacity(0.9), radius: 1.5, x: 0, y: 0.5))
                 for item in items {
-                    let text = Text(item.0).font(.system(size: 8.5, weight: .semibold)).foregroundColor(color)
                     let point: CGPoint
                     let anchor: UnitPoint
                     if item.1 <= 0.02 {
@@ -555,7 +573,15 @@ private struct ScopeAxisRow: View {
                     } else {
                         anchor = .center; point = CGPoint(x: w * item.1, y: h / 2)
                     }
-                    layer.draw(text, at: point, anchor: anchor)
+                    // True black outline for Canvas-drawn axis text (TextRenderer only reaches
+                    // SwiftUI Text views). Eight offset black glyph copies sit below the colour.
+                    let ink = Text(item.0).font(.system(size: 8.5, weight: .semibold)).foregroundColor(.black)
+                    for t in [(-0.5, 0.0), (0.5, 0.0), (0.0, -0.5), (0.0, 0.5),
+                              (-0.35, -0.35), (0.35, -0.35), (-0.35, 0.35), (0.35, 0.35)] {
+                        layer.draw(ink, at: CGPoint(x: point.x + t.0, y: point.y + t.1), anchor: anchor)
+                    }
+                    layer.draw(Text(item.0).font(.system(size: 8.5, weight: .semibold)).foregroundColor(color),
+                               at: point, anchor: anchor)
                 }
             }
             .frame(height: 13)
@@ -648,7 +674,7 @@ struct MicMeterCard: View {
             HStack(spacing: 4) {
                 Image(systemName: "mic.fill").font(.system(size: 8.5)).foregroundColor(MonitorUI.secondaryText)
                 Text("iPhone 麦克风").font(.system(size: 10.5, weight: .bold)).foregroundColor(MonitorUI.text)
-                    .lineLimit(1).minimumScaleFactor(0.8)
+                    .lineLimit(1).minimumScaleFactor(0.5)
                 Spacer(minLength: 0)
             }
             VStack(spacing: 3) {

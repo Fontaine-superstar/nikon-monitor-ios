@@ -11,6 +11,9 @@ import SwiftUI
 
 /// Glass surfaces / tokens for the landscape spec.
 enum MonitorGlass {
+    /// Liquid Glass surface opacity: exactly 80% (20% transparent), as requested. This is a
+    /// fixed design value, not a system opacity that `reduceTransparency` overrides.
+    static let surfaceOpacity: Double = 0.80
     static var reduceTransparency: Bool { UIAccessibility.isReduceTransparencyEnabled }
     static var baseOpacity: Double { reduceTransparency ? 0.92 : 0.62 }
 
@@ -30,8 +33,8 @@ enum MonitorGlass {
     /// Left rail width; the right tool rail is wider to fit the round 录制/拍摄 key.
     static let railWidth: CGFloat = 54
     static let rightRailWidth: CGFloat = 76
-    /// p1 popup column width (docked at the right edge of the preview, left of the right rail).
-    static let popupWidth: CGFloat = 122
+    /// Floating right-panel width, widened for legibility and comfortable touch targets.
+    static let popupWidth: CGFloat = 152
 }
 
 extension Color {
@@ -82,14 +85,25 @@ struct TopBarCell: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: -1) {
+            // Both lines use the exact same left edge and text alignment. Without this, a short
+            // label (e.g. "WB") centred by SwiftUI's implicit VStack behaviour appeared to float
+            // above the middle of a wider value, instead of lining up with its first character.
+            // fixedSize(horizontal: false, vertical: true) keeps each text line from getting a
+            // centred intrinsic box; frame(maxWidth: .infinity, alignment: .leading) pins both.
             Text(label)
                 .font(.system(size: 9, weight: .semibold))
                 .foregroundColor(selected ? Color.white.opacity(0.88) : Color.white.opacity(0.68))
                 .lineLimit(1).minimumScaleFactor(0.7)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
             Text(value)
                 .font(.system(size: 15, weight: .bold, design: .rounded)).monospacedDigit()
                 .foregroundColor(selected ? .white : (dimmed ? Color.white.opacity(0.38) : .white))
                 .lineLimit(1).minimumScaleFactor(0.5)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.horizontal, 4).padding(.vertical, 3)
         .frame(width: width, height: 36, alignment: .leading)
@@ -206,7 +220,6 @@ struct LeftRailTabs: View {
         }
         .frame(width: MonitorGlass.railWidth)
         .background(MonitorGlass.railSurface.ignoresSafeArea())
-        .overlay(alignment: .trailing) { Rectangle().fill(MonitorGlass.border).frame(width: 1).ignoresSafeArea() }
         // Distribute over the full screen height (not just the safe-area height) so 画面 / 连拍 /
         // 媒体 / 设置 sit at 12.5 % / 37.5 % / 62.5 % / 87.5 % with equal top and bottom margins.
         .ignoresSafeArea(.container, edges: .vertical)
@@ -236,12 +249,21 @@ struct VerticalFadeMask: View {
 
 // MARK: - Liquid Glass
 
-/// Native iOS 26 Liquid Glass (`.glassEffect`) with the hand-built frosted fallback on older iOS.
 extension View {
-    /// `tint == nil` → fully transparent iOS 26 `.clear` glass (no base colour); a tint switches to
-    /// `.regular` glass with that tint. Pre-iOS 26 falls back to a hairline rim when untinted.
+    /// All Liquid Glass surfaces share 80% opacity (20% transparent). On iOS 26 `.glassEffect`
+    /// has no public opacity parameter, so the native glass is placed in a background layer and
+    /// that layer alone is given `.opacity(0.80)`; text and controls stay fully opaque. On older
+    /// iOS the frosted fallback uses the same opacity. No accessibility override changes it:
+    /// the user explicitly requested a fixed 80% value.
     @ViewBuilder
     func liquidGlass(tint: Color? = nil, cornerRadius: CGFloat = 14, interactive: Bool = false) -> some View {
+        liquidGlassSurface(opacity: MonitorGlass.surfaceOpacity, tint: tint, cornerRadius: cornerRadius,
+                           interactive: interactive)
+    }
+
+    @ViewBuilder
+    private func liquidGlassSurface(opacity: Double, tint: Color?, cornerRadius: CGFloat,
+                                    interactive: Bool) -> some View {
         if #available(iOS 26.0, *) {
             let glass: Glass = {
                 var g: Glass = tint == nil ? .clear : .regular
@@ -249,16 +271,78 @@ extension View {
                 if interactive { g = g.interactive() }
                 return g
             }()
-            self.glassEffect(glass, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            // Put the native glass in a background layer and set THAT layer's opacity to 80%.
+            // Applying .opacity to the whole view would also fade its text; glassEffect has no
+            // public alpha parameter. This keeps glyphs fully opaque while the Liquid Glass
+            // material is 80% opaque (20% transparent) and the picture shows through.
+            self.glassTextOutline()
+                .background {
+                    Color.clear
+                        .glassEffect(glass, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                        .opacity(opacity)
+                        .allowsHitTesting(false)
+                }
         } else if let tint {
-            self.background(LiquidGlassBackground(tint: tint, cornerRadius: cornerRadius))
+            self.glassTextOutline()
+                .background(LiquidGlassBackground(tint: tint, cornerRadius: cornerRadius, opacity: opacity))
         } else {
-            self.background(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(LinearGradient(colors: [Color.white.opacity(0.45), Color.white.opacity(0.10)],
-                                                 startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 1)
-            )
+            self.glassTextOutline()
+                .background(
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .fill(Color.white.opacity(opacity))
+                        .overlay(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                            .strokeBorder(LinearGradient(colors: [Color.white.opacity(0.45), Color.white.opacity(0.10)],
+                                                         startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 1))
+                )
         }
+    }
+
+    /// Black glyph outline for every Text inside a Liquid Glass surface. iOS 18's
+    /// `textRenderer` draws eight black recoloured passes (0.4 pt around the glyph) underneath
+    /// the original text. This is a true outline, not a drop shadow: the text's own foreground
+    /// colour, Dynamic Type, line breaks and hit testing are untouched, and only Text descendants
+    /// in the receiver (the glass surface alone) get it. On iOS 16–17 there is no TextRenderer,
+    /// so four zero-blur directional black shadows approximate the outline (a slight top+bottom
+    /// and left+right stroke, no blurred halo).
+    @ViewBuilder
+    func glassTextOutline(_ width: CGFloat = 0.4) -> some View {
+        if #available(iOS 18.0, *) {
+            self.textRenderer(GlassTextOutlineRenderer(width: width))
+        } else {
+            // iOS 16–17 has no TextRenderer. Non-blurred black shadows offset in eight
+            // directions provide the same visible ink outline for glyphs on the glass surface.
+            self
+                .shadow(color: .black, radius: 0, x: -width, y: 0)
+                .shadow(color: .black, radius: 0, x: width, y: 0)
+                .shadow(color: .black, radius: 0, x: 0, y: -width)
+                .shadow(color: .black, radius: 0, x: 0, y: width)
+        }
+    }
+
+}
+
+@available(iOS 18.0, *)
+private struct GlassTextOutlineRenderer: TextRenderer {
+    var width: CGFloat = 0.4
+
+    func draw(layout: Text.Layout, in context: inout GraphicsContext) {
+        // Eight directions make a closed ink stroke around each glyph. colorMultiply(.black)
+        // preserves the glyph alpha (including antialiasing) while turning every colour black.
+        let dirs: [(CGFloat, CGFloat)] = [
+            (-1, 0), (1, 0), (0, -1), (0, 1),
+            (-0.71, -0.71), (0.71, -0.71), (-0.71, 0.71), (0.71, 0.71)
+        ]
+        for d in dirs {
+            var ink = context
+            ink.addFilter(.colorMultiply(.black))
+            ink.translateBy(x: d.0 * width, y: d.1 * width)
+            for line in layout { ink.draw(line) }
+        }
+        for line in layout { context.draw(line) }
+    }
+
+    var displayPadding: EdgeInsets {
+        EdgeInsets(top: width + 1, leading: width + 1, bottom: width + 1, trailing: width + 1)
     }
 }
 
@@ -266,12 +350,14 @@ extension View {
 struct LiquidGlassBackground: View {
     var tint: Color = Color(white: 0.5).opacity(0.25)
     var cornerRadius: CGFloat = 14
+    var opacity: Double = MonitorGlass.surfaceOpacity
 
     var body: some View {
         ZStack {
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                 .fill(.ultraThinMaterial)
                 .environment(\.colorScheme, .light)
+                .opacity(opacity)
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                 .fill(tint)
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
@@ -290,9 +376,10 @@ struct LiquidGlassBackground: View {
 
 // MARK: - p1-style popup
 
-/// p1-style full-height translucent popup column docked to the trailing edge of the preview area
-/// (left of the right rail). Rows are large centred captions stacked vertically; tap outside or the
-/// highlighted rail item to close.
+/// p1-style full-height translucent popup column docked to the trailing edge of the preview area.
+/// An empty title renders no header and no divider (used by choices-only flash/focus menus).
+/// Rows are large centred captions stacked vertically; tap outside or the highlighted rail item
+/// to close.
 struct RightPopupPanel<Content: View>: View {
     let title: String
     let width: CGFloat
@@ -309,12 +396,16 @@ struct RightPopupPanel<Content: View>: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Text(title)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundColor(.white.opacity(0.66))
-                .frame(maxWidth: .infinity)
-                .frame(height: 28)
-            Rectangle().fill(Color.white.opacity(0.10)).frame(height: 1)
+            // Flash and focus menus are choices-only: an empty title suppresses the whole
+            // header (and its divider), not just the text, so nothing but options is drawn.
+            if !title.isEmpty {
+                Text(title)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.66))
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 28)
+                Rectangle().fill(Color.white.opacity(0.10)).frame(height: 1)
+            }
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(spacing: 2) { content }
                     .padding(.horizontal, 6)
@@ -326,21 +417,16 @@ struct RightPopupPanel<Content: View>: View {
         }
         .frame(width: width)
         .frame(maxHeight: .infinity)
-        .background(PopupBackdrop())
-        .overlay(alignment: .leading) { Rectangle().fill(Color.white.opacity(0.14)).frame(width: 1) }
-        .contentShape(Rectangle())
+        // Floating native iOS 26 Liquid Glass card, matching 画幅参考 / 构图辅助. All right-rail
+        // panels and dial popups share this rounded, inset surface; no dark veil or docked strip.
+        .liquidGlass(cornerRadius: 22)
+        .shadow(color: .black.opacity(0.22), radius: 14, y: 4)
+        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
         .environment(\.colorScheme, .dark)
+        .accessibilityLabel(title.isEmpty ? "选项" : title)
         .accessibilityAddTraits(.isModal)
-    }
-}
-
-/// Frosted dark column behind a p1 popup: blurred image + a 42 % black veil.
-struct PopupBackdrop: View {
-    var body: some View {
-        ZStack {
-            Rectangle().fill(.ultraThinMaterial).environment(\.colorScheme, .dark)
-            Rectangle().fill(Color.black.opacity(0.42))
-        }
+        .onTapGesture { } // keep taps inside the card from falling through to the preview
     }
 }
 

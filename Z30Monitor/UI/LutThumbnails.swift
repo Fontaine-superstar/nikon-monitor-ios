@@ -51,7 +51,7 @@ final class LutThumbnailStore: ObservableObject {
     private func generateAll() {
         guard let base = LutThumbnailStore.baseImage(maxPixel: maxPixel),
               let basePixels = LutThumbnailStore.rgba(of: base) else { return }
-        // 原画 and 恒等校准 use the untouched base image.
+        // 原画 and「无」(the mathematical identity LUT) use the untouched base image.
         publish(LutThumbnailStore.originalKey, base)
         publish(LutPreset.identityID, base)
 

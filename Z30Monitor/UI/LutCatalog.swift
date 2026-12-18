@@ -29,7 +29,7 @@ struct LutPreset: Identifiable, Hashable {
 
     static let fujiPrefix = "builtin-fuji:"
     static let identityID = "builtin:identity"
-    static let identityName = "恒等校准 · 管线检查"
+    static let identityName = "无"
 
     init(_ category: LutCategory, _ shortName: String, _ subtitle: String, _ swatch: UInt32,
          _ label: String, _ name: String) {
@@ -50,6 +50,10 @@ struct LutPreset: Identifiable, Hashable {
     }
 
     static let all: [LutPreset] = [
+        // Log → Rec.709 technical conversion looks for matching camera tone (3)
+        .init(.cinema, "N-Log", "Nikon Log 还原", 0x55C8BA, "N-Log · Log 还原", "nlog-to-rec709.cube", "builtin:nlog-rec709"),
+        .init(.cinema, "Log3G10", "RWG Log 还原", 0x59B7E8, "Log3G10 · Log 还原", "log3g10-to-rec709.cube", "builtin:log3g10-rec709"),
+        .init(.cinema, "S-Log3", "Sony Log 还原", 0xE7A45A, "S-Log3 · Log 还原", "slog3-to-rec709.cube", "builtin:slog3-rec709"),
         // 人像 (12)
         .init(.portrait, "柔白人像", "富士风格", 0xF5DFC9, "柔白人像 · 富士风格", "looks/soft-skin.cube", "builtin:soft-skin"),
         .init(.portrait, "清冷透白", "富士风格", 0xC8DCF4, "清冷透白 · 富士风格", "looks/cool-skin.cube", "builtin:cool-skin"),
