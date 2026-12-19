@@ -60,6 +60,11 @@ struct ContentView: View {
                     .transition(.opacity)
             }
         }
+        // iPad: the system status bar (time / date / battery) is a hard boundary. The layout
+        // stays full-bleed (rails keep their width, the picture fills its column), but an opaque
+        // strip covers the status-bar band above EVERY page and the photo viewer so no app UI —
+        // rail, live picture, scopes, chrome, settings dock — shows beneath the clock / battery.
+        .overlay(alignment: .top) { TopBoundaryStrip() }
         // Root animation only for page changes. Never animate mediaPreview identity here:
         // that recreates the modal and breaks the pager. Media transitions live inside the pager.
         .animation(.easeInOut(duration: 0.2), value: page)
@@ -297,6 +302,9 @@ struct SettingsSheet: View {
                     Toggle("触控对焦", isOn: $model.touchEnabled)
                     Picker("构图网格", selection: Binding(get: { model.grid }, set: { model.grid = $0 })) {
                         Text("关闭").tag(0); Text("三分").tag(3); Text("四分").tag(4)
+                    }
+                    if MonitorAdapt.isPad {
+                        Toggle("预览充满屏幕", isOn: $model.aspectFillPreview)
                     }
                     if model.previewSizeApplied && !model.previewSizeOptions.isEmpty {
                         Picker("预览分辨率", selection: Binding(
@@ -623,6 +631,25 @@ struct ShareSheet: UIViewControllerRepresentable {
     let items: [Any]
     func makeUIViewController(context: Context) -> UIActivityViewController { UIActivityViewController(activityItems: items, applicationActivities: nil) }
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
+/// iPad status-bar safety boundary. Covers only the system status-bar strip (time / date /
+/// battery) with the app's page background so no app UI is drawn beneath it; the system's own
+/// status bar glyphs are composited above the app by iOS. Height is the robust
+/// `MonitorAdapt.windowTopInset` (never below the 32 pt iPad status bar). Not tappable: touches
+/// pass through to the system status bar. No-op on iPhone (no landscape status bar).
+struct TopBoundaryStrip: View {
+    var body: some View {
+        let h = MonitorAdapt.windowTopInset
+        if MonitorAdapt.isPad && h > 0 {
+            Rectangle().fill(MonitorUI.bg)
+                .frame(maxWidth: .infinity)
+                .frame(height: h)
+                .ignoresSafeArea(edges: .top)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+    }
 }
 
 // MARK: - Alerts / menus applied at root (kept separate for readability)

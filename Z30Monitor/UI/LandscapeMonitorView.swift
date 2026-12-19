@@ -214,7 +214,12 @@ struct LandscapeMonitorView: View {
             .flatMap { $0.windows }
         guard let window = windows.first(where: { $0.isKeyWindow }) ?? windows.first else { return EdgeInsets() }
         let i = window.safeAreaInsets
-        return EdgeInsets(top: i.top, leading: i.left, bottom: i.bottom, trailing: i.right)
+        // Top: never trust UIKit's inset alone on iPad — it can fall back to 10 pt after launch
+        // while the system status bar (time / battery) stays 32 pt tall. MonitorAdapt uses the
+        // larger of the window inset, the scene's status-bar frame and the 32 pt iPad bar so no
+        // app control / chrome can enter the status-bar strip.
+        return EdgeInsets(top: max(i.top, MonitorAdapt.windowTopInset),
+                          leading: i.left, bottom: i.bottom, trailing: i.right)
     }
 
     // MARK: - Left rail
@@ -261,12 +266,15 @@ struct LandscapeMonitorView: View {
                                      focusVisible: MonitorHudPolicy.itemVisible(userEnabled: model.hudEnabled, rightMenuOpen: rightOverlayOpen) && model.overlayShown(.afBrackets),
                                      falseColor: model.falseColor,
                                      splitVisible: splitVisible && model.overlayShown(.splitHandle), splitPos: $model.lutSplitPos,
-                                     hudVisible: !rightOverlayOpen,
+                                     hudVisible: !rightOverlayOpen, aspectFill: fillPreview,
                                      onSplitFinished: { model.saveLutSettings() })
                         // Composition guides are not HUD chrome. Keep the grid / aspect frame /
                         // horizon visible while their own right-side menu is open, so each change
                         // can be previewed immediately behind the translucent card.
-                        CompositionOverlay(rect: rect, aspect: model.aspectGuide, level: model.levelEnabled,
+                        // In aspect-fill the frame rect extends past the preview column; the
+                        // guide shade must only cover the VISIBLE picture area.
+                        CompositionOverlay(rect: rect.intersection(CGRect(origin: .zero, size: proxy.size)),
+                                           aspect: model.aspectGuide, level: model.levelEnabled,
                                            rollDegrees: model.cameraMetadata?.angles?.rollDegrees,
                                            pitchDegrees: model.cameraMetadata?.angles?.pitchDegrees,
                                            crosshair: model.crosshair, centerDot: model.centerDot)
@@ -289,10 +297,19 @@ struct LandscapeMonitorView: View {
 
     private func fittedFrameRect(in size: CGSize) -> CGRect {
         guard let img = model.currentImage, img.width > 0, img.height > 0 else { return .zero }
-        let s = min(size.width / CGFloat(img.width), size.height / CGFloat(img.height))
+        // iPad uses aspect-fill (same rule as the Metal kernel's `aspectFill`) so the preview
+        // has no black letterbox bands; overlays, grid, AF brackets and touch focus all use the
+        // same (slightly oversized) frame rect, clipped by the preview column.
+        let s = fillPreview
+            ? max(size.width / CGFloat(img.width), size.height / CGFloat(img.height))
+            : min(size.width / CGFloat(img.width), size.height / CGFloat(img.height))
         let w = CGFloat(img.width) * s, h = CGFloat(img.height) * s
         return CGRect(x: (size.width - w) / 2, y: (size.height - h) / 2, width: w, height: h)
     }
+
+    /// iPad's preview fills its column (no black letterbox bands) unless the user turns the
+    /// 「预览画面充满屏幕」 switch off in 设置 → 监看显示. iPhone always keeps aspect-fit.
+    private var fillPreview: Bool { MonitorAdapt.isPad && model.aspectFillPreview }
 
     private var splitVisible: Bool {
         model.hasDisplay && model.lutEnabled && model.activeLut != nil && model.lutStrength > 0 && model.lutSplit && !model.falseColor
@@ -311,6 +328,7 @@ struct LandscapeMonitorView: View {
         e.peakingColor = SIMD3(model.peakingColor.rgb.r, model.peakingColor.rgb.g, model.peakingColor.rgb.b)
         e.peakingStrength = Float(model.peakingStrength) / 100
         e.falseColor = model.falseColor
+        e.aspectFill = fillPreview
         return e
     }
 
@@ -785,7 +803,7 @@ struct LandscapeMonitorView: View {
         let safeTop = insetsTop + margin
         let safeBottom = h - insetsBottom - margin
         let fullItem = RailTab.mediumItemHeight        // 51.5 pt at scale 1, 77.25 pt on iPad
-        let minItem = 36 * MonitorAdapt.scale           // ≈ 0.70 scale: still a readable icon + caption
+        let minItem = 36 * MonitorAdapt.railScale       // ≈ 0.70 scale: still a readable icon + caption
         let maxKey: CGFloat = MonitorAdapt.shutterKey   // 70 pt on iPhone, scaled on iPad
         // Each side gets three items in the space between the safe edge and the key ring. The
         // smaller side (usually the bottom, under the home indicator) decides the item height,
@@ -800,7 +818,7 @@ struct LandscapeMonitorView: View {
         if item < minItem {
             item = minItem
             // Solve sideSpace(key) == 3 * item for key (bottom side is the binding one).
-            key = max(44 * MonitorAdapt.scale, h - 2 * (safeBottom - h / 2 + margin) - 3 * item - 2 * margin)
+            key = max(44 * MonitorAdapt.railScale, h - 2 * (safeBottom - h / 2 + margin) - 3 * item - 2 * margin)
             key = min(maxKey, key)
         }
         let scale = min(1, (item - 0.5) / (fullItem - 0.5))

@@ -26,13 +26,18 @@ enum MonitorAdapt {
     /// UI scale for the monitor chrome (1 on iPhone).
     static var scale: CGFloat { isPad ? padScale : 1 }
 
-    static var railWidth: CGFloat { 54 * scale }
-    static var rightRailWidth: CGFloat { 76 * scale }
+    /// Side-rail scale. The v1.0.22 1.5× rails (114 pt each) read as too wide / like black
+    /// side bars on iPad; the operator asked for 2/3 of that, i.e. the original phone-size rail.
+    /// Rail width, tab tiles, captions and the shutter key follow this; the rest of the iPad
+    /// chrome (top bar, HUD tiles, popups, dials, media grid) keeps the 1.5× scale.
+    static var railScale: CGFloat { isPad ? padScale * 2 / 3 : 1 }
+    static var railWidth: CGFloat { 54 * railScale }
+    static var rightRailWidth: CGFloat { 76 * railScale }
     static var popupWidth: CGFloat { 152 * scale }
     static var tileWidth: CGFloat { 130 * scale }
     static var tileHeight: CGFloat { 64 * scale }
     /// Shutter-key cap of the right rail (iPhone Camera's 70 pt) — also the scale base.
-    static var shutterKey: CGFloat { 70 * scale }
+    static var shutterKey: CGFloat { 70 * railScale }
     /// Scaled font size helper for the landscape chrome (keeps the iPhone artboard untouched).
     static func font(_ base: CGFloat) -> CGFloat { base * scale }
     /// Leftward nudge of the picture + HUD on the phone only. On the iPad the two side rails
@@ -53,14 +58,20 @@ enum MonitorAdapt {
         isPad ? leftRailOuter(gutter: 0) : rightRailWidth - previewLeftShift
     }
 
-    /// Real UIKit top safe-area inset of the key window (status bar height on iPad,
-    /// Dynamic Island gutter on iPhone). SwiftUI reports zero inside the full-bleed root.
+    /// Top boundary that app UI must stay below: the iPad system status bar (time / date /
+    /// battery). UIKit's `safeAreaInsets.top` was observed on iPadOS to fall back from 32 pt to
+    /// 10 pt after the first layout pass while `statusBarManager.statusBarFrame.height` stayed
+    /// 32 pt (and the glyphs reach ~22 pt) — so the safe boundary is the largest of the window
+    /// inset, the scene's status-bar frame and the 32 pt iPad status bar height. iPhone has no
+    /// status bar in landscape, so there it is just the window's own inset.
     static var windowTopInset: CGFloat {
-        let windows = UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-            .flatMap { $0.windows }
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let windows = scenes.flatMap { $0.windows }
         let window = windows.first(where: { $0.isKeyWindow }) ?? windows.first
-        return window?.safeAreaInsets.top ?? 0
+        let windowTop = window?.safeAreaInsets.top ?? 0
+        guard isPad else { return windowTop }   // iPhone landscape has no status bar
+        let bar = scenes.compactMap { $0.statusBarManager?.statusBarFrame.height }.max() ?? 0
+        return max(windowTop, bar, 32)
     }
 }
 
@@ -193,18 +204,18 @@ struct RailTab: View {
     let action: () -> Void
 
     /// Total height of a right-rail item (icon tile + gap + caption) at `medium` size.
-    static var mediumItemHeight: CGFloat { (38 + 0.5 + 13) * MonitorAdapt.scale }
+    static var mediumItemHeight: CGFloat { (38 + 0.5 + 13) * MonitorAdapt.railScale }
 
     var body: some View {
-        let k = mediumScale * MonitorAdapt.scale
-        let scale = MonitorAdapt.scale
+        let k = mediumScale * MonitorAdapt.railScale
+        let scale = MonitorAdapt.railScale
         let iconSize: CGFloat = compact ? 16 : (medium ? 22 * k : (large ? 23 * scale : 18))
         let tileW: CGFloat = compact ? 34 : (medium ? 46 * k : (large ? 46 * scale : 38))
         let tileH: CGFloat = compact ? 26 : (medium ? 38 * k : (large ? 40 * scale : 32))
         let corner: CGFloat = compact ? 8 : (medium ? 11 * k : (large ? 12 * scale : 10))
         let gap: CGFloat = compact ? 2 : (medium ? 0.5 * scale : (large ? 5 * scale : 4))
         let capSize: CGFloat = compact ? 8.5 : (medium ? 10.5 * k : (large ? 10.5 * scale : 9))
-        let boxW: CGFloat = (width ?? (compact ? 46 : (medium ? 62 : (large ? 50 : 46)))) * MonitorAdapt.scale
+        let boxW: CGFloat = (width ?? (compact ? 46 : (medium ? 62 : (large ? 50 : 46)))) * MonitorAdapt.railScale
         Button(action: action) {
             VStack(spacing: gap) {
                 Image(systemName: icon)

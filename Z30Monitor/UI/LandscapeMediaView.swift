@@ -9,14 +9,18 @@ struct LandscapeMediaView: View {
     var body: some View {
         GeometryReader { proxy in
             let insets = proxy.safeAreaInsets
+            // Same top boundary as the monitor page: on iPad the system status bar (time /
+            // battery) is a hard boundary. UIKit's SwiftUI/Gesture safe-area value (10 pt) is
+            // smaller than the real 32 pt status bar, so use the window-derived boundary.
+            let top = max(insets.top, MonitorAdapt.windowTopInset)
             HStack(spacing: 0) {
-                slotColumn(top: insets.top, bottom: insets.bottom)
+                slotColumn(top: top, bottom: insets.bottom)
                     .frame(width: 150 * MonitorAdapt.scale, alignment: .topLeading)
                     .frame(minWidth: 150 * MonitorAdapt.scale, idealWidth: 150 * MonitorAdapt.scale, maxWidth: 150 * MonitorAdapt.scale, maxHeight: .infinity, alignment: .topLeading)
                     .layoutPriority(2)
                     .clipped()
                 Divider().overlay(MonitorGlass.border).frame(width: 1)
-                imageArea(top: insets.top, bottom: insets.bottom)
+                imageArea(top: top, bottom: insets.bottom)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             .background(MonitorUI.bg.ignoresSafeArea())
@@ -78,12 +82,16 @@ struct LandscapeMediaView: View {
         .background(alignment: .top) {
             Rectangle().fill(.regularMaterial).frame(width: 150 * MonitorAdapt.scale)
                 .frame(maxHeight: .infinity, alignment: .top)
+                // iPad: the material column starts below the system status bar (time / battery)
+                // instead of running under it; the page background fills the strip above.
+                .padding(.top, MonitorAdapt.isPad ? max(top, MonitorAdapt.windowTopInset) : 0)
                 .padding(.bottom, -bottom)
                 .ignoresSafeArea(edges: .bottom)
         }
         .overlay(alignment: .trailing) {
             Rectangle().fill(MonitorGlass.border).frame(width: 1).frame(maxHeight: .infinity)
                 .ignoresSafeArea(edges: .bottom)
+                .padding(.top, MonitorAdapt.isPad ? max(top, MonitorAdapt.windowTopInset) : 0)
         }
     }
 
@@ -420,7 +428,10 @@ struct MediaPreviewOverlay: View {
             .flatMap { $0.windows }
         guard let window = windows.first(where: { $0.isKeyWindow }) ?? windows.first else { return EdgeInsets() }
         let i = window.safeAreaInsets
-        return EdgeInsets(top: i.top, leading: i.left, bottom: i.bottom, trailing: i.right)
+        // Top: iPad's UIKit inset can drop to 10 pt after the first layout while the status bar
+        // stays 32 pt tall — use the same upper boundary as the monitor / media pages.
+        return EdgeInsets(top: max(i.top, MonitorAdapt.windowTopInset),
+                          leading: i.left, bottom: i.bottom, trailing: i.right)
     }
 
     /// Reveal the current photo only when it is ready: cached photos are instant; a remote

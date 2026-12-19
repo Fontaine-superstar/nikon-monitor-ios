@@ -185,6 +185,14 @@ final class MonitorModel: ObservableObject {
         didSet { readoutRevision += 1 }
     }
     @Published var touchEnabled = true
+    /// iPad monitor canvas: fill the preview area with the frame (aspect-fill, cropping the
+    /// long edge) instead of letterboxing it with black bands. Defaults to on for iPad (the
+    /// operator asked for the iPad's black edges to go away); the Settings switch lets the
+    /// user return to the complete uncropped aspect-fit picture. iPhone is always aspect-fit.
+    @Published var aspectFillPreview: Bool = UserDefaults.standard.object(forKey: "preview.aspectFill") as? Bool
+        ?? (UIDevice.current.userInterfaceIdiom == .pad) {
+        didSet { UserDefaults.standard.set(aspectFillPreview, forKey: "preview.aspectFill") }
+    }
     /// Preview resolution requested from the body's LiveViewImageSize (0xD1AC): 0 = body
     /// default (not sent), 1 QVGA / 2 VGA / 3 XGA. Settings → 监看显示 → 预览分辨率.
     @Published var previewSizeRAW: Int = 0 {

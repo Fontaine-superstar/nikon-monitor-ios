@@ -93,6 +93,9 @@ struct FrameOverlay: View {
     /// False while a right-side menu is open: HUD annotations (AF bracket / split handle /
     /// false-colour legend) hide, while composition guides (grid / aspect / horizon) remain.
     var hudVisible: Bool = true
+    /// iPad: match the renderer's aspect-fill preview (frame scaled to fill, edges cropped) so
+    /// the grid, AF brackets, split handle and false-colour scale line up with what is shown.
+    var aspectFill: Bool = false
     let onSplitFinished: () -> Void
 
     private static let falseColors: [Color] = [Color(hex: 0x752BC7), Color(hex: 0x297DDB), Color(hex: 0x30C270),
@@ -102,6 +105,11 @@ struct FrameOverlay: View {
     var body: some View {
         GeometryReader { proxy in
             let rect = fittedRect(in: proxy.size)
+            // In aspect-fill the frame rect is larger than the view: clip overlays to the view
+            // (the preview column clips the picture) and use the VISIBLE frame area for HUD
+            // elements (split handle, false-colour scale, grid) so they never slide out of view.
+            let visible = aspectFill ? rect.intersection(CGRect(origin: .zero, size: proxy.size)) : rect
+            let drawRect = visible.isEmpty ? rect : visible
             ZStack {
                 // Grid
                 if grid > 0 {
@@ -117,16 +125,22 @@ struct FrameOverlay: View {
                     }
                 }
                 if let g = geometry, focusVisible { afBrackets(g, in: rect, mirror: mirror) }
-                if splitVisible && hudVisible { splitHandle(in: rect) }
-                if falseColor && hudVisible { falseColorScale(in: rect) }
+                // The split handle stays on the frame's own LU/raw boundary (the kernel splits
+                // at the same frame-relative position); .clipped() keeps it inside the view.
+                if splitVisible && hudVisible { splitHandle(in: rect, visible: drawRect) }
+                if falseColor && hudVisible { falseColorScale(in: drawRect) }
             }
+            .clipped()
         }
     }
 
-    /// Aspect-fit rectangle of the image inside the view (2× zoom handled by the renderer's scale).
+    /// Frame rectangle of the image inside the view: aspect-fit (letterboxed) for iPhone, or
+    /// aspect-fill (oversized + clipped by the preview column) for the iPad canvas.
     private func fittedRect(in size: CGSize) -> CGRect {
         guard let image else { return CGRect(origin: .zero, size: size) }
-        let s = min(size.width / CGFloat(image.width), size.height / CGFloat(image.height))
+        let s = aspectFill
+            ? max(size.width / CGFloat(image.width), size.height / CGFloat(image.height))
+            : min(size.width / CGFloat(image.width), size.height / CGFloat(image.height))
         let w = CGFloat(image.width) * s, h = CGFloat(image.height) * s
         return CGRect(x: (size.width - w) / 2, y: (size.height - h) / 2, width: w, height: h)
     }
@@ -154,13 +168,15 @@ struct FrameOverlay: View {
     }
 
     @ViewBuilder
-    private func splitHandle(in rect: CGRect) -> some View {
+    private func splitHandle(in rect: CGRect, visible: CGRect) -> some View {
         let x = rect.minX + rect.width * CGFloat(splitPos)
-        let cy = (max(rect.minY, 0) + min(rect.maxY, rect.maxY)) * 0.5
+        // Split position is frame-relative (kernel: p.x ≥ frameWidth * splitPos); the vertical
+        // span, pill and labels sit on the VISIBLE frame area (aspect-fill has a taller frame).
+        let cy = visible.midY
         ZStack {
-            Path { p in p.move(to: CGPoint(x: x, y: rect.minY)); p.addLine(to: CGPoint(x: x, y: rect.maxY)) }
+            Path { p in p.move(to: CGPoint(x: x, y: visible.minY)); p.addLine(to: CGPoint(x: x, y: visible.maxY)) }
                 .stroke(.black.opacity(0.4), lineWidth: 2.6)
-            Path { p in p.move(to: CGPoint(x: x, y: rect.minY)); p.addLine(to: CGPoint(x: x, y: rect.maxY)) }
+            Path { p in p.move(to: CGPoint(x: x, y: visible.minY)); p.addLine(to: CGPoint(x: x, y: visible.maxY)) }
                 .stroke(MonitorUI.gold.opacity(0.9), lineWidth: 1.2)
             Capsule().fill(Color(hex: 0x11141C).opacity(0.5))
                 .overlay(Capsule().stroke(MonitorUI.gold, lineWidth: 1.3))
@@ -171,12 +187,12 @@ struct FrameOverlay: View {
                     .padding(.horizontal, 7).padding(.vertical, 3)
                     .background(RoundedRectangle(cornerRadius: 9).fill(Color(hex: 0x0E1117).opacity(0.7))
                         .overlay(RoundedRectangle(cornerRadius: 9).stroke(MonitorUI.borderSubtle, lineWidth: 0.5)))
-                    .position(x: x - 23, y: rect.minY + 23)
+                    .position(x: x - 23, y: visible.minY + 23)
                 Text("LUT").font(.system(size: 9.5, weight: .bold)).foregroundColor(MonitorUI.gold)
                     .padding(.horizontal, 10).padding(.vertical, 3)
                     .background(RoundedRectangle(cornerRadius: 9).fill(Color(hex: 0x0E1117).opacity(0.7))
                         .overlay(RoundedRectangle(cornerRadius: 9).stroke(MonitorUI.borderSubtle, lineWidth: 0.5)))
-                    .position(x: x + 23, y: rect.minY + 23)
+                    .position(x: x + 23, y: visible.minY + 23)
             }
         }
         .contentShape(Rectangle())

@@ -30,6 +30,7 @@ struct Uniforms {
     float3 peakingColor; // mark RGB
     float3 domainMin;
     float3 domainMax;
+    float aspectFill;    // 1 = scale to FILL the drawable (crop edges), 0 = aspect-fit letterbox
 };
 
 struct PeakingParams {
@@ -174,17 +175,23 @@ kernel void monitorEffectsKernel(texture2d<float, access::sample> frame [[textur
     float2 outSize = float2(out.get_width(), out.get_height());
     float2 frameSize = float2(frame.get_width(), frame.get_height());
     // Aspect-fit the frame into the drawable and letterbox the rest (matches
-    // FrameOverlay.fittedRect so grid / AF brackets stay aligned).
-    float scale = min(outSize.x / frameSize.x, outSize.y / frameSize.y);
+    // FrameOverlay.fittedRect so grid / AF brackets stay aligned). With `aspectFill`
+    // (iPad monitor canvas) the frame instead scales to FILL the drawable — the same
+    // aspect-fit rule flipped to max — so the canvas shows picture edge to edge with
+    // no black bands; the cropped edges are still part of the frame texture and the
+    // overlays map through the same rect. Photo export leaves the flag at 0.
+    float scale = u.aspectFill > 0.5
+        ? max(outSize.x / frameSize.x, outSize.y / frameSize.y)
+        : min(outSize.x / frameSize.x, outSize.y / frameSize.y);
     float2 fitted = frameSize * scale;
     float2 origin = (outSize - fitted) * 0.5;
     float2 q = float2(gid) - origin;
-    if (q.x < 0.0 || q.y < 0.0 || q.x >= fitted.x || q.y >= fitted.y) {
+    if (u.aspectFill < 0.5 && (q.x < 0.0 || q.y < 0.0 || q.x >= fitted.x || q.y >= fitted.y)) {
         out.write(float4(0.0, 0.0, 0.0, 1.0), gid);
         return;
     }
     // Frame texel coordinates [0..frameWidth] x [0..frameHeight].
-    float2 p = q / scale;
+    float2 p = clamp(q / scale, float2(0.0), frameSize);
 
     float3 srgb = sampleFrame(frame, p, frameSize);
 

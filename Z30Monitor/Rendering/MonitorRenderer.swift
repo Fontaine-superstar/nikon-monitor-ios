@@ -200,13 +200,17 @@ public final class MonitorRenderer: NSObject, MTKViewDelegate {
         public var peakingColor = SIMD3<Float>(1.0, 0.18, 0.15)
         public var peakingStrength: Float = 0.6
         public var falseColor = false
+        /// iPad monitor canvas: 1 = scale the frame to FILL the preview area (crop the long
+        /// edge — no letterbox bands), 0 = aspect-fit with black bars (iPhone). Photo export
+        /// always uses 0.
+        public var aspectFill = false
         public init() {}
 
         public static func == (a: Effects, b: Effects) -> Bool {
             guard a.strength == b.strength, a.split == b.split, a.splitPos == b.splitPos, a.mirror == b.mirror,
                   a.zebra == b.zebra, a.zebraDirection == b.zebraDirection, a.peaking == b.peaking,
                   a.peakingColor == b.peakingColor, a.peakingStrength == b.peakingStrength,
-                  a.falseColor == b.falseColor else { return false }
+                  a.falseColor == b.falseColor, a.aspectFill == b.aspectFill else { return false }
             switch (a.lut, b.lut) {
             case (nil, nil): return true
             case (let l?, let r?): return l.size == r.size && l.pixels == r.pixels
@@ -453,7 +457,8 @@ public final class MonitorRenderer: NSObject, MTKViewDelegate {
                          falseColor: fx.falseColor ? 1 : 0,
                          peakingColor: fx.peakingColor,
                          domainMin: SIMD3(fx.lut?.minimum ?? [0, 0, 0]),
-                         domainMax: SIMD3(fx.lut?.maximum ?? [1, 1, 1]))
+                         domainMax: SIMD3(fx.lut?.maximum ?? [1, 1, 1]),
+                         aspectFill: fx.aspectFill ? 1 : 0)
         enc.setBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 0)
         // One kernel handles effects AND aspect-fit letterboxing for every frame path.
         let tw = max(1, pipeline.threadExecutionWidth)
@@ -531,6 +536,7 @@ struct Uniforms {
     var peakingColor: SIMD3<Float>
     var domainMin: SIMD3<Float>
     var domainMax: SIMD3<Float>
+    var aspectFill: Float
 }
 
 /// Full-resolution photo grading. It uses the SAME compute kernel and padded 3-D atlas as the
@@ -575,7 +581,8 @@ extension MonitorRenderer {
                          splitMode: 0, splitPos: 0, frameWidth: Float(w), zebra: 0, zebraDirection: 0,
                          peaking: 0, peakingStrength: 0, falseColor: 0,
                          peakingColor: SIMD3<Float>(1, 0.18, 0.15),
-                         domainMin: SIMD3(lut.minimum), domainMax: SIMD3(lut.maximum))
+                         domainMin: SIMD3(lut.minimum), domainMax: SIMD3(lut.maximum),
+                         aspectFill: 0) // full-size photo export: never crop
         encoder.setBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 0)
         let tw = max(1, pipeline.threadExecutionWidth)
         let th = max(1, min(tw, pipeline.maxTotalThreadsPerThreadgroup / tw))
