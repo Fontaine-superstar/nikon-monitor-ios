@@ -151,6 +151,99 @@ public final class NikonCamera {
         liveRequested = true
     }
 
+    /// Video-mode live view is opened in Nikon remote control mode (CAMERA_MODE[1]). When
+    /// the body's photo/movie lever goes back to photo, that remote mode must be released
+    /// with CAMERA_MODE[0]; otherwise the body stays in remote control (dials / body
+    /// controls locked) and CHANGE_AF_AREA is refused, which made touch focus dead after a
+    /// video detour until the camera was restarted. OpenCine restores PC-camera mode
+    /// defensively on photo (re)entry for the same reason.
+    /// Only a successful OK clears our flags; a busy/refused response is retried by the next
+    /// mode probe. Returns true when the body-mode request was sent and accepted.
+    /// Only a successful OK clears our flags: a refused response returns false and the
+    /// caller retries on its next mode probe. True also means "already in body control".
+    @discardableResult
+    public func restoreBodyControlAfterMovie() throws -> Bool {
+        guard supports(Ptp.CAMERA_MODE), controlMode else { return true }
+        if recording != .unknown && recording != .stopped { return false }
+        let reply = try session.call(Ptp.CAMERA_MODE, [0])
+        guard reply.code == Ptp.OK else {
+            log("监看：视频切回照片，请求机身控制被拒 \(Ptp.hex(reply.code))")
+            return false
+        }
+        controlMode = false
+        bodyModeRequested = true
+        log("监看：视频切回照片，恢复机身控制模式")
+        return true
+    }
+
+    // MARK: - Preview image size / compression (OpenCine LiveViewStreamPreset)
+
+    /// LiveViewImageSize (0xD1AC): 1 ≈ QVGA, 2 ≈ VGA, 3 ≈ XGA. OpenCine `LiveViewStreamPreset`.
+    public static let liveViewSizeChoices: [(raw: Int64, label: String)] = [
+        (3, "高 (XGA)"), (2, "标准 (VGA)"), (1, "省流 (QVGA)")
+    ]
+    /// LiveViewImageCompression (0xD1BC): 0..5 = Basic/Normal/Fine × size/quality priority.
+    /// OpenCine maps Fast→0, Balanced→3, Quality→5 and falls back 1/3/5 → 0/2/4 for Z50-class bodies.
+    public static func liveViewCompressionFor(size: Int64) -> Int64 {
+        switch size { case 3: return 5; case 2: return 3; default: return 0 }
+    }
+
+    /// Current LiveViewImageSize value (nil when the body does not expose 0xD1AC).
+    public func liveViewImageSize() -> Int64? {
+        if let d = try? describe(Ptp.Props.liveViewImageSize) { return d.value }
+        // Some bodies expose 0xD1AC only through GET_PROP, not a descriptor.
+        return rawPropertyValue(Ptp.Props.liveViewImageSize)
+    }
+
+    /// The size to display in settings: prefer the descriptor value, fall back to raw GET_PROP.
+    public func currentLiveViewSize() -> Int64 {
+        if let d = try? describe(Ptp.Props.liveViewImageSize) { return d.value }
+        return rawPropertyValue(Ptp.Props.liveViewImageSize) ?? 0
+    }
+
+    /// Reads the descriptor for the preview size. Used by the settings panel to show only the
+    /// choices the body actually advertises (never a made-up list).
+    public func liveViewSizeDescriptor() -> Ptp.Property? {
+        try? describe(Ptp.Props.liveViewImageSize)
+    }
+
+    /// Writes LiveViewImageSize (+ matching compression) through the same standard PIMA
+    /// SetDevicePropValue path OpenCine uses (1-byte data-out). Returns the accepted size, or
+    /// throws with the body's refusal. Caller restarts live view before the next frame.
+    @discardableResult
+    public func setLiveViewImageSize(_ size: Int64) throws -> Int64 {
+        let descriptor = try describe(Ptp.Props.liveViewImageSize)
+        guard descriptor.writable else { throw PtpSession.Failure.io("机身报告预览分辨率只读") }
+        if !descriptor.choices.isEmpty && !descriptor.choices.contains(size) {
+            throw PtpSession.Failure.io("机身未提供该预览分辨率")
+        }
+        _ = try session.send(Ptp.SET_PROP, Ptp.scalarBytes(descriptor.type, size),
+                             [UInt32(Ptp.Props.liveViewImageSize)]).requireOk()
+        // Compression follows the size (same three grades as OpenCine's stream presets).
+        let compression = NikonCamera.liveViewCompressionFor(size: size)
+        if let c = try? describe(Ptp.Props.liveViewImageCompression), c.writable,
+           c.choices.isEmpty || c.choices.contains(compression) {
+            var accepted = try? session.send(Ptp.SET_PROP, Ptp.scalarBytes(c.type, compression),
+                                            [UInt32(Ptp.Props.liveViewImageCompression)]).requireOk().code
+            if accepted != Ptp.OK, let fallback = NikonCamera.liveViewCompressionFallback(compression) {
+                accepted = try? session.send(Ptp.SET_PROP, Ptp.scalarBytes(c.type, fallback),
+                                             [UInt32(Ptp.Props.liveViewImageCompression)]).requireOk().code
+            }
+        }
+        // Read back: only report success when the body's own descriptor now holds the value.
+        let after = try describe(Ptp.Props.liveViewImageSize)
+        guard after.value == size else {
+            throw PtpSession.Failure.io("机身未接受该预览分辨率（读回 \(after.value)）")
+        }
+        return size
+    }
+
+    /// Z50-class bodies accept only 0/2/4; a refused quality-priority byte steps to the same
+    /// grade's size-priority byte (OpenCine `LiveViewQualityBias.compressionFallback`).
+    public static func liveViewCompressionFallback(_ byte: Int64) -> Int64? {
+        switch byte { case 1, 3, 5: return byte - 1; default: return nil }
+    }
+
     public func waitReady() throws {
         if !readySupported { return }
         for _ in 0..<15 {

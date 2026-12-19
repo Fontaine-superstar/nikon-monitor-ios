@@ -74,6 +74,10 @@ public enum Ptp {
         public static let wbColorTempMovie: UInt16 = 0xD21A
         /// LiveViewSelector: the body's photo / movie lever (0 = photo, 1 = movie).
         public static let liveViewSelector: UInt16 = 0xD1A6
+        /// LiveViewImageSize (1 QVGA / 2 VGA / 3 XGA) — OpenCine LiveViewStreamPreset.
+        public static let liveViewImageSize: UInt16 = 0xD1AC
+        /// LiveViewImageCompression (0..5 Basic/Normal/Fine × size/quality priority).
+        public static let liveViewImageCompression: UInt16 = 0xD1BC
         /// MovieRecordScreenSize (8 bytes: bits 48-63 width, 32-47 height, 16-23 frame rate).
         public static let movieRecordScreenSize: UInt16 = 0xD0A0
         /// MovieFileType (codec / bit depth / container).

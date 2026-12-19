@@ -17,6 +17,7 @@ struct ContentView: View {
     @StateBox private var showReadings = false
     @StateBox private var confirmDisconnect = false
     @StateBox private var confirmRemote = false
+    @Namespace private var mediaZoomNamespace
 
     var body: some View {
         ZStack {
@@ -47,7 +48,7 @@ struct ContentView: View {
             // makes it physically full-screen in landscape; the transition is a horizontal
             // slide + cross-fade between items (and a matching slide when closing).
             if model.mediaPreview != nil {
-                MediaPreviewOverlay(onClose: { model.closeMediaPreview() },
+                MediaPreviewOverlay(onClose: { withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) { model.closeMediaPreview() } },
                                     onSave: { model.quickSaveMediaPreview() },
                                     onShare: { model.shareMediaPreview() })
                     .environmentObject(model)
@@ -64,6 +65,7 @@ struct ContentView: View {
         .animation(.easeInOut(duration: 0.2), value: page)
         .background(MonitorUI.bg.ignoresSafeArea())
         .preferredColorScheme(.dark)
+        .environment(\.mediaZoomNamespace, mediaZoomNamespace)
         .onAppear {
             model.appWillEnterForeground()
             let logModel = model
@@ -295,6 +297,16 @@ struct SettingsSheet: View {
                     Picker("构图网格", selection: Binding(get: { model.grid }, set: { model.grid = $0 })) {
                         Text("关闭").tag(0); Text("三分").tag(3); Text("四分").tag(4)
                     }
+                    if model.previewSizeApplied && !model.previewSizeOptions.isEmpty {
+                        Picker("预览分辨率", selection: Binding(
+                            get: { Int(model.previewSizeCurrent) },
+                            set: { model.setPreviewSize(Int($0)) })) {
+                            ForEach(model.previewSizeOptions, id: \.raw) { opt in
+                                Text(opt.label).tag(Int(opt.raw))
+                            }
+                        }
+                        .disabled(model.previewSizeBusy)
+                    }
                 }
                 Section("辅助监看") {
                     Toggle("波形图", isOn: $model.waveform)
@@ -438,7 +450,7 @@ struct SettingsSheet: View {
                 } header: {
                     Text("陀螺仪记录").id("settings.gyro")
                 } footer: {
-                    Text("开启后在相机开始录像时记录手机陀螺仪，结束录像后保留录制前后各 2 秒。文件位于 我的 iPhone › Nikon Monitor › 陀螺仪记录，可通过共享按钮导出。陀螺仪记录不会控制相机。")
+                    Text("开启后在相机开始录像时记录手机陀螺仪，结束录像后保留录制前后各 2 秒。文件位于 我的 \(UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone") › Nikon Monitor › 陀螺仪记录，可通过共享按钮导出。陀螺仪记录不会控制相机。")
                 }
                 Section("帮助与诊断") {
                     Button("连接帮助") { openHomepage?() }
@@ -562,7 +574,7 @@ struct DiagnosticsSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
-                    Label("日志实时保存至：文件 App → 我的 iPhone → Nikon Monitor → Nikon Monitor 日志.log", systemImage: "folder")
+                    Label("日志实时保存至：文件 App → 我的 \(UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone") → Nikon Monitor → Nikon Monitor 日志.log", systemImage: "folder")
                         .font(.system(size: 11)).foregroundColor(MonitorUI.secondaryText)
                         .fixedSize(horizontal: false, vertical: true)
                     Text("\(model.connected ? model.cameraModel : "未连接") / iOS\n硬件验证：未完成\n不包含照片或视频内容。\n\n\(model.log.text)")

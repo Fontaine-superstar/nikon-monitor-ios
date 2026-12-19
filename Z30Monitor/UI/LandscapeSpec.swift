@@ -9,6 +9,27 @@ import SwiftUI
 //     trailing edge of the preview (big centred rows, dark pill = current choice, blue = on);
 //   • the LUT menu uses the p2 layout (name column + filmstrip thumbnail column).
 
+/// iPad layout adaptation. iPad Pro 11-inch has ~1210 pt of landscape width; the iPhone
+/// design's fixed 54/76 pt rails and 130×64 pt tiles look like small islands on it. A single
+/// 1.22× scale for the touch chrome (rails, tiles, popup cards, top-bar cells) keeps the
+/// iPhone layout untouched while giving the iPad comfortable targets (all ≥ 44 pt) without
+/// stretching the picture. Follows Apple HIG: no simulated materials, same controls, only
+/// size & spacing adapt to the regular size class.
+enum MonitorAdapt {
+    static var isPad: Bool { UIDevice.current.userInterfaceIdiom == .pad }
+    static let padScale: CGFloat = 1.22
+    /// UI scale for the monitor chrome (1 on iPhone).
+    static var scale: CGFloat { isPad ? padScale : 1 }
+
+    static var railWidth: CGFloat { 54 * scale }
+    static var rightRailWidth: CGFloat { 76 * scale }
+    static var popupWidth: CGFloat { 152 * scale }
+    static var tileWidth: CGFloat { 130 * scale }
+    static var tileHeight: CGFloat { 64 * scale }
+    /// Shutter-key cap of the right rail (iPhone Camera's 70 pt) — also the scale base.
+    static var shutterKey: CGFloat { 70 * scale }
+}
+
 /// Glass surfaces / tokens for the landscape spec.
 enum MonitorGlass {
     /// Liquid Glass surface opacity: exactly 80% (20% transparent), as requested. This is a
@@ -84,6 +105,7 @@ struct TopBarCell: View {
     let onTap: (CameraReadout?) -> Void
 
     var body: some View {
+        let s = MonitorAdapt.scale
         VStack(alignment: .leading, spacing: -1) {
             // Both lines use the exact same left edge and text alignment. Without this, a short
             // label (e.g. "WB") centred by SwiftUI's implicit VStack behaviour appeared to float
@@ -91,14 +113,14 @@ struct TopBarCell: View {
             // fixedSize(horizontal: false, vertical: true) keeps each text line from getting a
             // centred intrinsic box; frame(maxWidth: .infinity, alignment: .leading) pins both.
             Text(label)
-                .font(.system(size: 9, weight: .semibold))
+                .font(.system(size: 9 * s, weight: .semibold))
                 .foregroundColor(selected ? Color.white.opacity(0.88) : Color.white.opacity(0.68))
                 .lineLimit(1).minimumScaleFactor(0.7)
                 .multilineTextAlignment(.leading)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
             Text(value)
-                .font(.system(size: 15, weight: .bold, design: .rounded)).monospacedDigit()
+                .font(.system(size: 15 * s, weight: .bold, design: .rounded)).monospacedDigit()
                 .foregroundColor(selected ? .white : (dimmed ? Color.white.opacity(0.38) : .white))
                 .lineLimit(1).minimumScaleFactor(0.5)
                 .multilineTextAlignment(.leading)
@@ -106,7 +128,7 @@ struct TopBarCell: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.horizontal, 4).padding(.vertical, 3)
-        .frame(width: width, height: 36, alignment: .leading)
+        .frame(width: width, height: 36 * s, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: 9, style: .continuous)
                 .fill(selected ? MonitorGlass.popupBlue : (field != nil ? Color.white.opacity(0.001) : Color.clear))
@@ -140,14 +162,14 @@ struct RailTab: View {
     static var mediumItemHeight: CGFloat { 38 + 0.5 + 13 }
 
     var body: some View {
-        let k = mediumScale
+        let k = mediumScale * MonitorAdapt.scale
         let iconSize: CGFloat = compact ? 16 : (medium ? 22 * k : (large ? 23 : 18))
         let tileW: CGFloat = compact ? 34 : (medium ? 46 * k : (large ? 46 : 38))
         let tileH: CGFloat = compact ? 26 : (medium ? 38 * k : (large ? 40 : 32))
         let corner: CGFloat = compact ? 8 : (medium ? 11 * k : (large ? 12 : 10))
         let gap: CGFloat = compact ? 2 : (medium ? 0.5 : (large ? 5 : 4))
         let capSize: CGFloat = compact ? 8.5 : (medium ? 10.5 * k : (large ? 10.5 : 9))
-        let boxW: CGFloat = width ?? (compact ? 46 : (medium ? 62 : (large ? 50 : 46)))
+        let boxW: CGFloat = (width ?? (compact ? 46 : (medium ? 62 : (large ? 50 : 46)))) * MonitorAdapt.scale
         Button(action: action) {
             VStack(spacing: gap) {
                 Image(systemName: icon)
@@ -218,7 +240,7 @@ struct LeftRailTabs: View {
                 }
             }
         }
-        .frame(width: MonitorGlass.railWidth)
+        .frame(width: MonitorAdapt.railWidth)
         .background(MonitorGlass.railSurface.ignoresSafeArea())
         // Distribute over the full screen height (not just the safe-area height) so 画面 / 连拍 /
         // 媒体 / 设置 sit at 12.5 % / 37.5 % / 62.5 % / 87.5 % with equal top and bottom margins.
@@ -386,7 +408,7 @@ struct RightPopupPanel<Content: View>: View {
     let onClose: () -> Void
     @ViewBuilder let content: Content
 
-    init(title: String, width: CGFloat = MonitorGlass.popupWidth, onClose: @escaping () -> Void,
+    init(title: String, width: CGFloat = MonitorAdapt.popupWidth, onClose: @escaping () -> Void,
          @ViewBuilder content: () -> Content) {
         self.title = title
         self.width = width
@@ -400,10 +422,11 @@ struct RightPopupPanel<Content: View>: View {
             // header (and its divider), not just the text, so nothing but options is drawn.
             if !title.isEmpty {
                 Text(title)
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.system(size: 11 * MonitorAdapt.scale, weight: .semibold))
                     .foregroundColor(.white.opacity(0.66))
                     .frame(maxWidth: .infinity)
-                    .frame(height: 28)
+                    .padding(.top, 4)
+                    .frame(height: 30 * MonitorAdapt.scale)
                 Rectangle().fill(Color.white.opacity(0.10)).frame(height: 1)
             }
             ScrollView(.vertical, showsIndicators: false) {
@@ -504,5 +527,21 @@ struct PopupSliderRow: View {
         }
         .padding(.horizontal, 6)
         .padding(.vertical, 4)
+    }
+}
+
+
+// MARK: - Photo viewer hero transition namespace
+
+/// Shared namespace for the thumbnail → full-screen photo transition (system Photos style).
+/// ContentView owns the namespace; the media grid registers each thumbnail as a source and the
+/// full-screen viewer consumes the same id.
+struct MediaZoomNamespaceKey: EnvironmentKey {
+    static let defaultValue: Namespace.ID? = nil
+}
+extension EnvironmentValues {
+    var mediaZoomNamespace: Namespace.ID? {
+        get { self[MediaZoomNamespaceKey.self] }
+        set { self[MediaZoomNamespaceKey.self] = newValue }
     }
 }

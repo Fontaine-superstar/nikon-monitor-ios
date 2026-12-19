@@ -164,10 +164,12 @@ struct LandscapeMediaView: View {
                 Spacer()
             } else {
                 ScrollView(showsIndicators: false) {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 130, maximum: 190), spacing: 10)], alignment: .leading, spacing: 10) {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: MonitorAdapt.isPad ? 170 : 130, maximum: MonitorAdapt.isPad ? 250 : 190), spacing: 10)], alignment: .leading, spacing: 10) {
                         ForEach(model.mediaItems, id: \.handle) { info in
                             MediaCell(info: info, image: model.mediaThumbnails[info.handle]) {
-                                model.loadMediaPreview(info)
+                                withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                                    model.loadMediaPreview(info)
+                                }
                             }
                         }
                     }
@@ -192,9 +194,14 @@ enum MediaStorageChip {
 }
 
 struct MediaCell: View {
+    @EnvironmentObject private var model: MonitorModel
+    @Environment(\.mediaZoomNamespace) private var mediaZoomNamespace
+    @Namespace private var localZoomNamespace
     let info: Ptp.ObjectInfo
     let image: CGImage?
     let onTap: () -> Void
+
+    private var heroNamespace: Namespace.ID { mediaZoomNamespace ?? localZoomNamespace }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -217,6 +224,7 @@ struct MediaCell: View {
                 }
             }
             .frame(height: 96)
+            .matchedGeometryEffect(id: "mediaHero-\(info.handle)", in: heroNamespace, isSource: model.mediaPreview == nil)
             .contentShape(Rectangle())
             .onTapGesture(perform: onTap)
             Text(info.name).font(.system(size: 9, weight: .medium)).foregroundColor(.white)
@@ -238,52 +246,73 @@ struct MediaCell: View {
 /// picture layer below is keyed by the photo id, so only that layer slides/fades on a page change.
 struct MediaPreviewOverlay: View {
     @EnvironmentObject var model: MonitorModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.mediaZoomNamespace) private var mediaZoomNamespace
+    @Namespace private var localZoomNamespace
     let onClose: () -> Void
     let onSave: () -> Void
     let onShare: () -> Void
     @StateBox private var dragX: CGFloat = 0
+    @StateBox private var verticalDrag: CGFloat = 0
+    @StateBox private var scale: CGFloat = 1
+    @StateBox private var baseScale: CGFloat = 1
+    @StateBox private var pan: CGSize = .zero
+    @StateBox private var basePan: CGSize = .zero
+    @StateBox private var chromeShown = true
     @StateBox private var lastStep = 1
-    @StateBox private var frameSize = CGSize.zero
     /// Cross-fade bookkeeping. `retainedImage` is the last fully displayed picture and stays
-    /// underneath until the new full resolution image (or a cached photo) is ready. Keeping it
-    /// here avoids the flash to an intermediate thumbnail / empty black canvas while paging, and
-    /// lets the thumbnail → full image upgrade use the same opacity animation.
+    /// underneath until the new full resolution image (or a cached photo) is ready.
     @StateBox private var retainedImage: CGImage?
     @StateBox private var incomingOpacity: Double = 1
     @StateBox private var fadeSerial = 0
     @StateBox private var shownImage: CGImage?
-    /// UIKit window safe area, including the Dynamic Island / notch side gutter and home
-    /// indicator. The root ignores the safe area for its black canvas, so SwiftUI reports zero
-    /// insets here; the controls below must use the actual key-window insets instead.
     @StateBox private var windowInsets = EdgeInsets()
+
+    private var heroNamespace: Namespace.ID { mediaZoomNamespace ?? localZoomNamespace }
+    private var isZoomed: Bool { scale > 1.02 }
 
     var body: some View {
         GeometryReader { proxy in
             ZStack(alignment: .topLeading) {
-                // Edge-to-edge black photo canvas (allowed to fill the screen); only controls
-                // respect the notch and Home indicator via windowInsets.
-                Color.black.ignoresSafeArea()
+                // Photos-style scrim: fades out while the picture is dragged down to dismiss.
+                Color.black.opacity(max(0.25, 1 - Double(verticalDrag) / Double(max(1, proxy.size.height)) * 0.8))
+                    .ignoresSafeArea()
                 if let preview = model.mediaPreview {
+                    let photoW = max(1, proxy.size.width - 2 * max(10, windowInsets.leading + 8))
+                    let photoH = max(1, proxy.size.height - 64)
+                    // Photos-style interactive paging: the neighbour page peeks in from the edge
+                    // the finger is moving toward while the current one follows the finger.
+                    if abs(dragX) > 2, let neighbour = model.mediaPreviewNeighbourImage(dragX < 0 ? 1 : -1) {
+                        stillImage(neighbour)
+                            .frame(width: photoW, height: photoH)
+                            .scaleEffect(scale)
+                            .offset(x: dragX + (dragX < 0 ? proxy.size.width : -proxy.size.width), y: verticalDrag)
+                            .frame(width: proxy.size.width, height: proxy.size.height, alignment: .center)
+                    }
                     photo(preview)
-                        .frame(width: max(1, proxy.size.width - 2 * max(10, windowInsets.leading + 8)),
-                               height: max(1, proxy.size.height - 64))
-                        .offset(x: dragX)
+                        .frame(width: photoW, height: photoH)
+                        .scaleEffect(scale * (1 - min(0.25, abs(verticalDrag) / max(1, proxy.size.height) * 0.6)))
+                        .offset(x: dragX, y: verticalDrag + pan.height)
+                        .offset(x: pan.width)
                         .frame(width: proxy.size.width, height: proxy.size.height, alignment: .center)
-                        .gesture(pageDrag)
-                    chrome(preview)
+                        .contentShape(Rectangle())
+                        .gesture(allGestures(proxy))
+                        .onTapGesture(count: 2) { toggleZoom(at: CGPoint(x: proxy.size.width / 2, y: proxy.size.height / 2), size: proxy.size) }
+                        .onTapGesture { withAnimation(.easeInOut(duration: 0.2)) { chromeShown.toggle() } }
+                    if chromeShown { chrome(preview) }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
         }
         .ignoresSafeArea()
         .onAppear {
             windowInsets = Self.readSafeAreaInsets()
             shownImage = model.mediaPreview?.image
+            resetTransform()
         }
         .onChange(of: model.mediaPreview?.id) { _ in
-            // A new item starts at rest. Retain the previous picture underneath while the new
-            // one loads. No new thumbnail, empty canvas or loading label is painted over it.
-            dragX = 0
+            dragX = 0; verticalDrag = 0; scale = 1; baseScale = 1; pan = .zero; basePan = .zero
             retainedImage = shownImage
             incomingOpacity = retainedImage == nil ? 1 : 0
             scheduleIncomingImage()
@@ -294,7 +323,93 @@ struct MediaPreviewOverlay: View {
         .onChange(of: model.mediaPreview?.image.map { ObjectIdentifier($0) }) { _ in
             scheduleIncomingImage()
         }
+        .onChange(of: model.mediaPreview == nil) { nilPreview in
+            if nilPreview { resetTransform() }
+        }
         .accessibilityAddTraits(.isModal)
+    }
+
+    private func resetTransform() {
+        dragX = 0; verticalDrag = 0; scale = 1; baseScale = 1; pan = .zero; basePan = .zero
+        chromeShown = true
+    }
+
+    /// Gesture composition:
+    /// • at 1× horizontal drag pages to the neighbour (interactive, follows the finger);
+    /// • at 1× downward drag dismisses (rubber-banded, spring back if not far enough);
+    /// • when zoomed: drag pans, pinch changes the magnification about the pinch centre;
+    /// • pinch in from 1× also drives zoom; double tap toggles 1× ↔ 2.5×;
+    /// • tapping once hides / shows the chrome (system Photos behaviour).
+    private func allGestures(_ proxy: GeometryProxy) -> some Gesture {
+        let drag = DragGesture(minimumDistance: 8)
+            .onChanged { value in
+                if isZoomed {
+                    pan = CGSize(width: basePan.width + value.translation.width,
+                                 height: basePan.height + value.translation.height)
+                } else if abs(value.translation.width) >= abs(value.translation.height) {
+                    // Rubber band at the first / last page (no neighbour to pull in).
+                    let dir = value.translation.width < 0 ? 1 : -1
+                    let hasNeighbour = model.mediaPreviewNeighbourImage(dir) != nil
+                    dragX = hasNeighbour ? value.translation.width : value.translation.width / 3
+                } else {
+                    verticalDrag = value.translation.height
+                }
+            }
+            .onEnded { value in
+                if isZoomed { endPan(); return }
+                let dx = Double(value.translation.width), dy = Double(value.translation.height)
+                if abs(dx) >= abs(dy) {
+                    // Photos-style paging: distance or projected velocity; also page when a
+                    // short but decisive flick was released.
+                    let predicted = Double(value.predictedEndTranslation.width) - dx
+                    let shouldPage = abs(dx) > 44 || abs(predicted) > 120
+                    if shouldPage {
+                        let delta = (dx + predicted) < 0 ? 1 : -1
+                        let moved = model.stepMediaPreview(delta)
+                        if moved { lastStep = delta }
+                    }
+                    withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) { dragX = 0 }
+                } else {
+                    let threshold = Double(proxy.size.height) * 0.16
+                    if abs(dy) > threshold || abs(value.predictedEndTranslation.height) > threshold * 1.6 {
+                        withAnimation(.easeInOut(duration: reduceMotion ? 0.05 : 0.22)) { verticalDrag = dy < 0 ? -proxy.size.height : proxy.size.height }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { onClose() }
+                    } else {
+                        withAnimation(.spring(response: 0.3, dampingFraction: 0.84)) { verticalDrag = 0 }
+                    }
+                }
+            }
+        let pinch = MagnificationGesture()
+            .onChanged { value in
+                scale = max(1, min(5, baseScale * value))
+                if scale <= 1 { basePan = .zero; pan = .zero }
+            }
+            .onEnded { _ in
+                baseScale = scale
+                if scale <= 1.02 { withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) { scale = 1; baseScale = 1; pan = .zero; basePan = .zero } }
+            }
+        return drag.simultaneously(with: pinch)
+    }
+
+    private func endPan() {
+        basePan = pan
+        // Keep a zoomed image from panning completely away (simple clamped freedom like Photos).
+        let limit = 300 * max(0, scale - 1)
+        pan.width = min(limit, max(-limit, pan.width))
+        pan.height = min(limit, max(-limit, pan.height))
+        basePan = pan
+    }
+
+    private func toggleZoom(at point: CGPoint, size: CGSize) {
+        if isZoomed {
+            withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+                scale = 1; baseScale = 1; pan = .zero; basePan = .zero
+            }
+        } else {
+            withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+                scale = 2.5; baseScale = 2.5; pan = .zero; basePan = .zero
+            }
+        }
     }
 
     /// Reads real UIKit safe-area insets from the key window. The view's root is full-bleed, so
@@ -308,34 +423,10 @@ struct MediaPreviewOverlay: View {
         return EdgeInsets(top: i.top, leading: i.left, bottom: i.bottom, trailing: i.right)
     }
 
-    private var pageDrag: some Gesture {
-        DragGesture(minimumDistance: 12)
-            .onChanged { value in dragX = value.translation.width }
-            .onEnded { value in
-                let dx = Double(value.translation.width)
-                let dy = Double(value.translation.height)
-                // OpenCine MonitorPhotoPageSwipe thresholds: 60 pt and |dx| > 1.5·|dy|.
-                let pages = abs(dx) >= 60 && abs(dx) > abs(dy) * 1.5
-                guard pages else {
-                    withAnimation(.spring(response: 0.26, dampingFraction: 0.82)) { dragX = 0 }
-                    return
-                }
-                let delta = dx < 0 ? 1 : -1
-                // Change the preview inside the SAME overlay instance (never `.id` the pager).
-                let moved = model.stepMediaPreview(delta)
-                if moved { lastStep = delta }
-                withAnimation(.snappy(duration: 0.34)) { dragX = 0 }
-            }
-    }
-
     /// Reveal the current photo only when it is ready: cached photos are instant; a remote
-    /// load keeps the last complete picture underneath until its full decode arrives. Opacity
-    /// is animated explicitly (0 → 1, 0.28 s ease-in-out), so paging does not jump through a
-    /// low-resolution thumbnail. The leading/trailing edge never contributes a brand-new modal.
+    /// load keeps the last complete picture underneath until its full decode arrives.
     private func scheduleIncomingImage() {
         guard let preview = model.mediaPreview else { return }
-        // Invalidate *all* earlier callbacks before any early return. Otherwise the scheduled
-        // cleanup from an older image could clear the retained background during a newer load.
         fadeSerial &+= 1
         if preview.loading && retainedImage != nil { return }
         if !preview.loading, retainedImage == nil, let shownImage, shownImage !== preview.image {
@@ -370,16 +461,19 @@ struct MediaPreviewOverlay: View {
 
     @ViewBuilder private func photo(_ preview: MonitorModel.MediaPreview) -> some View {
         ZStack {
-            // The previous complete image is a sole background layer until fade-out finishes.
             if let retainedImage {
                 stillImage(retainedImage)
             }
             if let image = preview.image {
                 stillImage(image)
                     .opacity(incomingOpacity)
-                    // When a thumbnail arrives first (new photo in flight) we intentionally keep
-                    // opacity at zero behind the retained picture; when decoding completes the
-                    // same layer is revealed in a single smooth cross-fade.
+                    .matchedGeometryEffect(id: "mediaHero-\(preview.id)", in: heroNamespace)
+            } else if let thumb = model.mediaThumbnails[preview.id] {
+                // The grid thumbnail is already on screen under the hero transition — draw it
+                // (full-bleed fit) while the full-resolution image is still being fetched.
+                stillImage(thumb)
+                    .opacity(incomingOpacity)
+                    .matchedGeometryEffect(id: "mediaHero-\(preview.id)", in: heroNamespace)
             }
             if preview.loading && (preview.image == nil || incomingOpacity < 1 && retainedImage == nil) {
                 VStack(spacing: 8) {
@@ -455,10 +549,8 @@ struct MediaPreviewOverlay: View {
             }
             .padding(.bottom, windowInsets.bottom + 8)
         }
-        // Controls stay inside the notch gutter on both sides and above the Home indicator.
-        // The black photo canvas itself still fills edge-to-edge.
         .padding(.leading, max(windowInsets.leading, 0))
         .padding(.trailing, max(windowInsets.trailing, 0))
+        .transition(.opacity)
     }
-
 }

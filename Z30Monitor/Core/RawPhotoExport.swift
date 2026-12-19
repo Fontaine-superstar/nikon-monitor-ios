@@ -26,7 +26,7 @@ public enum PhotoCaptureError: Error, LocalizedError, Equatable {
         case .releaseTimedOut: return "等待相机完成快门超时"
         case .noNewRaw: return "未发现新拍摄的 RAW 文件"
         case .rawTransferInvalid: return "RAW 文件下载不完整"
-        case .rawDecodeFailed: return "这台 iPhone 无法解码该 RAW"
+        case .rawDecodeFailed: return "此设备无法解码该 RAW"
         case .lutFailed: return "当前 LUT 处理失败"
         case .exportFailed: return "JPEG 编码失败"
         case .photosDenied: return "无法保存到相册，请允许添加照片权限"

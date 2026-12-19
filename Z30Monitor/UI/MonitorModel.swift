@@ -185,6 +185,19 @@ final class MonitorModel: ObservableObject {
         didSet { readoutRevision += 1 }
     }
     @Published var touchEnabled = true
+    /// Preview resolution requested from the body's LiveViewImageSize (0xD1AC): 0 = body
+    /// default (not sent), 1 QVGA / 2 VGA / 3 XGA. Settings → 监看显示 → 预览分辨率.
+    @Published var previewSizeRAW: Int = 0 {
+        didSet {
+            guard previewSizeRAW != oldValue else { return }
+            UserDefaults.standard.set(previewSizeRAW, forKey: "preview.sizeRaw")
+        }
+    }
+    @Published var previewSizeOptions: [(raw: Int64, label: String)] = []
+    @Published var previewSizeCurrent: Int64 = 0
+    @Published var previewSizeBusy = false
+    @Published var previewSizeStatus = ""
+    private(set) var previewSizeApplied = false
     @Published var fullScreen = false
 
     // MARK: - On-screen element switches (设置 → 辅助监看)
@@ -446,6 +459,9 @@ final class MonitorModel: ObservableObject {
     private var extrasUnsupportedMovieSpec = false
     private var lastModeAt: Int64 = 0
     private var lastAppMode: Int?
+    /// The body was in video (CAMERA_MODE remote control was held) and the lever is back
+    /// on photo. Clear CAMERA_MODE[0] until the body accepts it — retried by each mode probe.
+    private var pendingBodyControlRestore = false
     private var modeUnsupportedLogged = false
     private var lastModeDiag = ""
     private var movieSpecMisses = 0
@@ -495,6 +511,15 @@ final class MonitorModel: ObservableObject {
         if let saved = d.string(forKey: "lut.file"), !saved.isEmpty {
             restoreLut(id: saved)
         }
+        previewSizeRAW = max(0, min(3, d.integer(forKey: "preview.sizeRaw")))
+        #if DEBUG
+        // Screenshot aid only: seed the connected-camera preview-size picker on the simulator.
+        if ProcessInfo.processInfo.arguments.contains("-debugPreviewSize") {
+            previewSizeOptions = NikonCamera.liveViewSizeChoices
+            previewSizeCurrent = 2
+            previewSizeApplied = true
+        }
+        #endif
         #if DEBUG
         // Screenshot aids for the monitor effects (simctl cannot tap the assist popups):
         //   -debugPeaking sets focus peaking on, -debugFalseColor sets false colour on.
@@ -557,7 +582,7 @@ final class MonitorModel: ObservableObject {
             setStatus("相机访问被拒绝", "请在 设置 > 隐私与安全性 > 相机 中允许 Nikon Monitor")
             notice = "需要相机访问权限\n请在系统设置中允许 Nikon Monitor 访问相机"
             alert = CameraAlert(title: "需要相机访问权限",
-                                message: "请到 iPhone「设置 > 隐私与安全性 > 相机」中打开 Nikon Monitor 的开关，然后回到这里重新连接。")
+                                message: "请到 \(UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone")「设置 > 隐私与安全性 > 相机」中打开 Nikon Monitor 的开关，然后回到这里重新连接。")
             return
         }
         if left <= 0 {
@@ -688,6 +713,19 @@ final class MonitorModel: ObservableObject {
                         self.log.add("应用模式: \(appModeOK ? "已进入" : "机身未接受")；\(firstProbe.summary)")
                         self.resetExtrasPolling()
                         let probe = MonitorProbe(cam)
+                        // Read the preview-size descriptor before the first live-view start; the
+                        // chosen value (if any) is written after the body accepted body control.
+                        let sizeDescriptor = cam.liveViewSizeDescriptor()
+                        // Only the choices the camera's descriptor actually advertises — never
+                        // a made-up ladder (a body may allow only QVGA/VGA, or none).
+                        let sizeChoices: [(raw: Int64, label: String)] = NikonCamera.liveViewSizeChoices.filter { choice in
+                            guard let d = sizeDescriptor else { return false }
+                            if !d.choices.isEmpty { return d.choices.contains(choice.raw) }
+                            if d.range { return choice.raw >= d.min && choice.raw <= d.max }
+                            return false
+                        }
+                        let sizeCurrent = cam.currentLiveViewSize()
+                        let sizeWritable = sizeDescriptor?.writable ?? false
                         Task { @MainActor in
                             guard g == self.generation, self.foreground else { return }
                             self.transport = t; self.session = s; self.camera = cam; self.monitorProbe = probe
@@ -709,9 +747,13 @@ final class MonitorModel: ObservableObject {
                             self.wbTuneAvailable = false; self.wbTuneValue = nil
                             self.cardFreeImages = nil; self.cardFreeBytes = nil; self.cardTotalBytes = nil
                             self.autoConnectFailures = 0
+                            self.previewSizeOptions = sizeWritable ? sizeChoices : []
+                            self.previewSizeCurrent = sizeCurrent
+                            self.previewSizeApplied = sizeWritable
                             self.scheduleTick(100)
                             self.refreshFlash()
                             self.refreshFocusControls()
+                            self.applyPreviewSizeOnConnect()
                             // Auto-start live view: no "开启监看" confirmation. Quiet so a failure
                             // only leaves the banner with a retry button instead of a modal alert.
                             self.startMonitoring(remoteControl: false, quiet: true)
@@ -769,6 +811,7 @@ final class MonitorModel: ObservableObject {
         flashChoices = []; flashRaw = nil; flashStatus = "尚未读取"
         focusModeOptions = []; focusModeCurrent = nil; focusAreaOptions = []; focusAreaCurrent = nil
         focusControlBusy = false; focusControlStatus = "尚未读取"; focusControlEditable = false
+        previewSizeOptions = []; previewSizeCurrent = 0; previewSizeBusy = false; previewSizeApplied = false
         micControls = []; micControlBusy = false; micControlNotice = ""
         videoMode = false; appModeKnown = false; liveFps = 0; wbKelvin = nil; movieSpecLabel = nil
         mediaItems = []; mediaThumbnails = [:]; mediaLoading = false; mediaNotice = ""
@@ -882,6 +925,49 @@ final class MonitorModel: ObservableObject {
             if !(self?.hasFrame ?? true) { self?.notice = "等待相机画面…" }
             self?.scheduleTick(16)
         }, quiet: quiet)
+    }
+
+    /// Writes the persisted preview size (if the user chose one and the body accepts it) at
+    /// connection time. Runs on the worker so it never blocks the main thread.
+    private func applyPreviewSizeOnConnect() {
+        guard previewSizeRAW > 0, previewSizeApplied else { return }
+        let g = generation
+        let want = previewSizeRAW
+        worker.async { [weak self] in
+            guard let self, g == self.generation, let cam = self.camera else { return }
+            do {
+                _ = try cam.setLiveViewImageSize(Int64(want))
+                self.log.add("预览分辨率: 请求 \(want) 已写入")
+            } catch {
+                self.log.add("预览分辨率: 写入失败 \(error)")
+            }
+        }
+    }
+
+    /// Settings → 监看显示 → 预览分辨率. Applies immediately (headless live view restart not
+    /// needed: the next GetLiveViewImage returns the new frame size) and persists.
+    func setPreviewSize(_ raw: Int) {
+        guard previewSizeApplied, let cam = camera else { return }
+        let g = generation
+        let want = Int64(raw)
+        previewSizeBusy = true
+        worker.async { [weak self] in
+            guard let self, g == self.generation else { return }
+            do {
+                _ = try cam.setLiveViewImageSize(want)
+                DispatchQueue.main.async {
+                    self.previewSizeCurrent = want
+                    self.previewSizeRAW = raw
+                    self.previewSizeBusy = false
+                    self.log.add("预览分辨率: 已切换为 \(raw)")
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.previewSizeBusy = false
+                    self.alert = CameraAlert(title: "无法设置预览分辨率", message: self.describe(error))
+                }
+            }
+        }
     }
 
     func closeMonitoring() {
@@ -1897,6 +1983,7 @@ final class MonitorModel: ObservableObject {
         extrasUnsupportedMovieSpec = false
         lastModeAt = 0
         lastAppMode = nil
+        pendingBodyControlRestore = false
         modeUnsupportedLogged = false
         lastModeDiag = ""
         movieSpecMisses = 0
@@ -2025,10 +2112,16 @@ final class MonitorModel: ObservableObject {
         if let movie = probe.movie {
             let flag = movie ? 1 : 0
             if lastAppMode != flag || videoMode != movie || !appModeKnown {
+                let returningFromMovie = appModeKnown && lastAppMode == 1 && !movie
                 lastAppMode = flag
                 // Property availability depends on the mode: drop codes rejected in the
                 // other mode and re-read the extras (movie spec, WB Kelvin, format) right away.
                 monitorProbe?.resetAfterModeChange()
+                // Video-mode monitoring holds CAMERA_MODE[1] (remote control). The body
+                // keeps its dials/buttons locked in that mode and refuses CHANGE_AF_AREA
+                // until it is returned to body control, so a video → photo lever flip must
+                // release it (or touch focus stays dead until the camera is restarted).
+                if returningFromMovie { pendingBodyControlRestore = true }
                 lastExtrasAt = 0
                 extrasUnsupportedMovieSpec = false; movieSpecMisses = 0
                 extrasUnsupportedWbTemp = false; wbTempMisses = 0
@@ -2052,6 +2145,16 @@ final class MonitorModel: ObservableObject {
                         self.photoPictureLabel = nil
                         self.log.add("相机模式: \(movie ? "视频" : "照片")（\(probe.source) 回报）")
                     }
+                }
+            }
+            // Retry until the body accepts CAMERA_MODE[0]: a release/AF/cleaning can refuse
+            // the switch for a beat. Without this the body keeps its dials locked (remote
+            // control) and CHANGE_AF_AREA stays refused after a video detour.
+            if !movie, pendingBodyControlRestore, let cam = camera {
+                do {
+                    if try cam.restoreBodyControlAfterMovie() { pendingBodyControlRestore = false }
+                } catch {
+                    log.add("监看：视频切回照片，恢复机身控制失败 \(error)")
                 }
             }
         } else if !modeUnsupportedLogged {
@@ -3302,6 +3405,16 @@ final class MonitorModel: ObservableObject {
     var mediaPreviewIndex: Int? {
         guard let id = mediaPreview?.id else { return nil }
         return mediaItems.firstIndex { $0.handle == id }
+    }
+
+    /// Image for the neighbour page (delta ±1) used while a horizontal swipe is in flight:
+    /// full-resolution cached image when present, else the grid thumbnail. Nil at the ends.
+    func mediaPreviewNeighbourImage(_ delta: Int) -> CGImage? {
+        guard let index = mediaPreviewIndex else { return nil }
+        let target = index + delta
+        guard mediaItems.indices.contains(target) else { return nil }
+        let handle = mediaItems[target].handle
+        return mediaPreviewCache[handle]?.image ?? mediaThumbnails[handle]
     }
 
     /// Move to the neighbouring photo/video inside the current card listing, preserving order.

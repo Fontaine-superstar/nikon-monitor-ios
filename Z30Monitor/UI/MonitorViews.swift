@@ -673,7 +673,7 @@ struct MicMeterCard: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 4) {
                 Image(systemName: "mic.fill").font(.system(size: 8.5)).foregroundColor(MonitorUI.secondaryText)
-                Text("iPhone 麦克风").font(.system(size: 10.5, weight: .bold)).foregroundColor(MonitorUI.text)
+                Text(UIDevice.current.userInterfaceIdiom == .pad ? "相机麦克风" : "iPhone 麦克风").font(.system(size: 10.5, weight: .bold)).foregroundColor(MonitorUI.text)
                     .lineLimit(1).minimumScaleFactor(0.5)
                 Spacer(minLength: 0)
             }

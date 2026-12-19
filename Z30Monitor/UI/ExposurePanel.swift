@@ -16,7 +16,10 @@ struct TopBarEditPopup: View {
 
     private var isWB: Bool { field == .whiteBalance }
     private var hasDriveExtras: Bool { field == .release && !model.driveExtras.isEmpty }
-    private var popupWidth: CGFloat { isWB ? 350 : (hasDriveExtras ? 338 : 170) }
+    private var popupWidth: CGFloat {
+        let s = MonitorAdapt.scale
+        return (isWB ? 350 : (hasDriveExtras ? 338 : 170)) * s
+    }
 
     /// Column caption above the dial (the drive popup labels its two columns).
     private var columnTitle: String? {
@@ -37,11 +40,11 @@ struct TopBarEditPopup: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 statusFooter
             }
-            .frame(width: isWB ? 150 : 170)
+            .frame(width: (isWB ? 150 : 170) * MonitorAdapt.scale)
             if isWB {
                 Rectangle().fill(Color.white.opacity(0.10)).frame(width: 1)
                 WhiteBalanceTuningView()
-                    .frame(width: 176)
+                    .frame(width: 176 * MonitorAdapt.scale)
                     .padding(.horizontal, 9)
                     .padding(.vertical, 8)
             } else if hasDriveExtras {
@@ -52,7 +55,7 @@ struct TopBarEditPopup: View {
                             .frame(maxHeight: .infinity)
                     }
                 }
-                .frame(width: 156)
+                .frame(width: 156 * MonitorAdapt.scale)
                 .padding(.horizontal, 4)
                 .padding(.vertical, 6)
             }

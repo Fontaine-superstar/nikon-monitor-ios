@@ -239,6 +239,86 @@ test("video mode needs remote camera mode before LiveView; photo mode keeps body
     // After a failed first attempt in remote mode, the manual retry must not send mode 0.
     equal(f.writes.flatMap { $0 }.count > 0, true)
 }
+test("video → photo restores CAMERA_MODE[0] so body control / touch AF is released again") {
+    // Remote start (video): CAMERA_MODE[1] then LIVE_START. Lever back on photo: the
+    // helper must send CAMERA_MODE[0] and not repeat it once the body accepted.
+    let f = Fake(join(handshake(Ptp.CAMERA_MODE, Ptp.LIVE_START, Ptp.LIVE_IMAGE),
+                      response(Ptp.OK, 1), response(Ptp.OK, 2),
+                      response(Ptp.OK, 3), response(Ptp.OK, 4)), 64)
+    let cam = try NikonCamera(session(f), { _ in })
+    try cam.startLive(remoteControl: true)
+    equal(f.operation(2), Ptp.CAMERA_MODE); equal(f.param(2, 0), 1)
+    let before = f.writes.count
+    equal(try cam.restoreBodyControlAfterMovie(), true)
+    equal(f.operation(before), Ptp.CAMERA_MODE); equal(f.param(before, 0), 0)
+    let after = f.writes.count
+    equal(try cam.restoreBodyControlAfterMovie(), true)   // already body control: no wire traffic
+    equal(f.writes.count, after)
+}
+test("video → photo body-control restore is retried after a busy refusal") {
+    let f = Fake(join(handshake(Ptp.CAMERA_MODE, Ptp.LIVE_START, Ptp.LIVE_IMAGE),
+                      response(Ptp.OK, 1), response(Ptp.OK, 2),
+                      response(Ptp.BUSY, 3), response(Ptp.OK, 4)), 64)
+    let cam = try NikonCamera(session(f), { _ in })
+    try cam.startLive(remoteControl: true)
+    equal(try cam.restoreBodyControlAfterMovie(), false)  // refused: flags stay remote
+    let calls = f.writes.count
+    equal(try cam.restoreBodyControlAfterMovie(), true)   // retried and accepted
+    equal(f.operation(calls), Ptp.CAMERA_MODE); equal(f.param(calls, 0), 0)
+}
+test("photo-only start never sends a body-control restore") {
+    let f = Fake(join(handshake(Ptp.CAMERA_MODE, Ptp.LIVE_START, Ptp.LIVE_IMAGE),
+                      response(Ptp.OK, 1), response(Ptp.OK, 2)), 64)
+    let cam = try NikonCamera(session(f), { _ in })
+    try cam.startLive(remoteControl: false)               // photo: CAMERA_MODE[0] already
+    let before = f.writes.count
+    equal(try cam.restoreBodyControlAfterMovie(), true)
+    equal(f.writes.count, before)
+}
+
+test("LiveViewImageSize 0xD1AC writes the size byte and readback confirms it") {
+    // descriptor: code 0xD1AC, type UINT8(2), writable, default 2, current 2, form enum, count 3, 1,2,3
+    let desc = join(shorts(Int(Ptp.Props.liveViewImageSize), 2), [1], [2, 2], [2], shorts(3), [1, 2, 3])
+    var descAfter = desc; descAfter[6] = 3   // current-value byte becomes 3 after the write
+    let compDesc = join(shorts(Int(Ptp.Props.liveViewImageCompression), 2), [0], [3, 3], [2], shorts(3), [0, 2, 4])
+    let cameraInfo = info([Ptp.GET_PROP_DESC, Ptp.SET_PROP], [Ptp.Props.liveViewImageSize])
+    // setLiveViewImageSize: describe(size) → SET_PROP(ok) → describe(compression, read-only)
+    // → describe(size) readback.
+    let f = Fake(join(data(Ptp.GET_INFO, 0, cameraInfo), response(Ptp.OK, 0),
+                      data(Ptp.GET_PROP_DESC, 1, desc),
+                      response(Ptp.OK, 2),
+                      data(Ptp.GET_PROP_DESC, 3, compDesc),
+                      data(Ptp.GET_PROP_DESC, 4, descAfter)), 200)
+    let cam = try NikonCamera(session(f), { _ in })
+    equal(try cam.setLiveViewImageSize(3), 3)
+    // exactly one SET_PROP command (type 1) was sent for 0xD1AC, with the one-byte value 3
+    let setCommands = f.writes.indices.filter { Ptp.u16(f.writes[$0], 4) == 1 && Ptp.u16(f.writes[$0], 6) == Ptp.SET_PROP }
+    equal(setCommands.count, 1)
+    equal(f.param(setCommands[0], 0), UInt32(Ptp.Props.liveViewImageSize))
+    let setData = f.writes.indices.filter { Ptp.u16(f.writes[$0], 4) == 2 && Ptp.u16(f.writes[$0], 6) == Ptp.SET_PROP }
+    equal(setData.count, 1)
+    equal(f.writes[setData[0]].last, 3)
+}
+test("LiveViewImageSize refuses a read-only descriptor before any SET_PROP") {
+    let readOnly = join(shorts(Int(Ptp.Props.liveViewImageSize), 2), [0], [2, 2], [2], shorts(3), [1, 2, 3])
+    let cameraInfo = info([Ptp.GET_PROP_DESC, Ptp.SET_PROP], [Ptp.Props.liveViewImageSize])
+    let f = Fake(join(data(Ptp.GET_INFO, 0, cameraInfo), response(Ptp.OK, 0),
+                      data(Ptp.GET_PROP_DESC, 1, readOnly)), 200)
+    let cam = try NikonCamera(session(f), { _ in })
+    io { _ = try cam.setLiveViewImageSize(3) }       // read-only → refused before SET_PROP
+    equal(f.writes.filter { Ptp.u16($0, 4) == 1 && Ptp.u16($0, 6) == Ptp.SET_PROP }.count, 0)
+}
+test("preview compression maps to OpenCine presets and falls back from quality-priority bytes") {
+    equal(NikonCamera.liveViewCompressionFor(size: 1), 0)
+    equal(NikonCamera.liveViewCompressionFor(size: 2), 3)
+    equal(NikonCamera.liveViewCompressionFor(size: 3), 5)
+    equal(NikonCamera.liveViewCompressionFallback(5), 4)
+    equal(NikonCamera.liveViewCompressionFallback(3), 2)
+    equal(NikonCamera.liveViewCompressionFallback(1), 0)
+    equal(NikonCamera.liveViewCompressionFallback(0), nil)
+    equal(NikonCamera.liveViewSizeChoices.map { $0.raw }, [3, 2, 1])
+}
+
 test("property enum validates writable values") {
     let p = try Ptp.Property(join(shorts(0x500F, 4), [1], shorts(100, 200), [2], shorts(3, 100, 200, 400)))
     equal(p.value, 200); equal(p.accepts(400), true); equal(p.accepts(800), false)
@@ -1258,7 +1338,7 @@ test("One-tap RAW export policy requires RAW-only, single-frame and tracks only 
     equal(PhotoExportStage.failed("x").active, false); equal(PhotoExportStage.saved.title, "JPEG 已保存到相册")
     for s: PhotoExportStage in [.preparing, .releasing, .waitingFile, .downloading(retries: 1), .decoding, .applyingLut, .saving] { equal(s.active, true) }
     // End-to-end size data only here (simulator/device actual Core Image + Metal export pending).
-    equal(PhotoCaptureError.rawDecodeFailed.errorDescription, "这台 iPhone 无法解码该 RAW")
+    equal(PhotoCaptureError.rawDecodeFailed.errorDescription, "此设备无法解码该 RAW")
 }
 
 print("\n\(passed) protocol checks passed. Hardware and on-device UI are not covered.")

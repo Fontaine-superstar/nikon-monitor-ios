@@ -56,12 +56,12 @@ struct LandscapeMonitorView: View {
             // keep their previous sizes; only the dark rail backgrounds extend into the safe
             // gutter, and the interactive rail content is inset away from the notch / island.
             let gutter = max(windowSafeInsets.leading, windowSafeInsets.trailing)
-            let railOuter = max(MonitorGlass.railWidth, MonitorGlass.rightRailWidth) + gutter
+            let railOuter = max(MonitorAdapt.railWidth, MonitorAdapt.rightRailWidth) + gutter
             // Picture + HUD (everything in the centre ZStack) shift left as one unit; rails do not.
             let railLeftShift = max(0, Self.previewLeftShift)
             let effectiveRailOuter = railOuter - railLeftShift
             HStack(spacing: 0) {
-                leftRail(insets: windowSafeInsets, outerWidth: max(MonitorGlass.railWidth, effectiveRailOuter))
+                leftRail(insets: windowSafeInsets, outerWidth: max(MonitorAdapt.railWidth, effectiveRailOuter))
                 ZStack {
                     MonitorUI.voidBlack
                     liveFrame
@@ -393,9 +393,10 @@ struct LandscapeMonitorView: View {
         let wb: String = model.whiteBalanceTopDisplay
         let focal: String = model.focalLengthMM.map { "\($0)mm" } ?? CameraReadout.unavailable
         return GeometryReader { geo in
-            let rightW: CGFloat = 168
+            let s = MonitorAdapt.scale
+            let rightW: CGFloat = 168 * s
             let usable = max(240, geo.size.width - 16)
-            let width = max(44, min(64, (usable - rightW - 24) / 6))
+            let width = max(44, min(64 * s, (usable - rightW - 24) / 6))
             HStack(spacing: 4) {
                 TopBarCell(label: "焦距", value: focal, field: nil, width: width, onTap: { _ in })
                 cell(label: "快门", value: model.readings[.shutter] ?? CameraReadout.unavailable, field: .shutter, width: width)
@@ -405,26 +406,26 @@ struct LandscapeMonitorView: View {
                 cell(label: "设定优化校准", value: model.pictureControlDisplay, field: .picture, width: width)
                 Spacer(minLength: 2)
                 HStack(spacing: 6) {
-                    timecode.frame(width: 84, alignment: .trailing)
+                    timecode.frame(width: 84 * s, alignment: .trailing)
                     // PHOTO / VIDEO badge: large heavy letter in a filled capsule, so it reads
                     // as a mode marker and never blends into the PASM text right next to it
                     // (which can itself be a "P" for Program).
                     Text(model.videoMode ? "V" : "P")
-                        .font(.system(size: 22, weight: .heavy, design: .rounded))
+                        .font(.system(size: 22 * s, weight: .heavy, design: .rounded))
                         .foregroundColor(.white)
-                        .frame(width: 30, height: 30)
+                        .frame(width: 30 * s, height: 30 * s)
                         .background(Capsule().fill(model.videoMode ? MonitorGlass.red : MonitorGlass.popupBlue))
                     Text(pasmText)
-                        .font(.system(size: 15, weight: .semibold)).foregroundColor(.white.opacity(0.82))
+                        .font(.system(size: 15 * s, weight: .semibold)).foregroundColor(.white.opacity(0.82))
                         .lineLimit(1).minimumScaleFactor(0.7)
-                        .frame(width: 30, alignment: .trailing)
+                        .frame(width: 30 * s, alignment: .trailing)
                 }
                 .padding(.trailing, 2)
             }
             .padding(.horizontal, 8).padding(.vertical, 5)
             .frame(width: geo.size.width, alignment: .leading)
         }
-        .frame(height: 46)
+        .frame(height: 46 * MonitorAdapt.scale)
         // Native iOS 26 Liquid Glass, fully transparent (`.clear`, no tint / base colour).
         .liquidGlass(cornerRadius: 14)
     }
@@ -454,7 +455,7 @@ struct LandscapeMonitorView: View {
         TimelineView(.periodic(from: Date(), by: 0.2)) { context in
             let recording = model.recording == .recording
             Text(timecode(at: context.date))
-                .font(.system(size: 16, weight: .bold, design: .monospaced)).monospacedDigit()
+                .font(.system(size: 16 * MonitorAdapt.scale, weight: .bold, design: .monospaced)).monospacedDigit()
                 .foregroundColor(.white.opacity(recording ? 1 : 0.78))
                 .lineLimit(1).minimumScaleFactor(0.7)
                 .animation(.easeInOut(duration: 0.2), value: recording)
@@ -475,8 +476,8 @@ struct LandscapeMonitorView: View {
     // MARK: - Bottom cyan tiles
 
     private var bottomTiles: some View {
-        let tileH: CGFloat = 64
-        let tileW: CGFloat = 130
+        let tileH: CGFloat = MonitorAdapt.tileHeight
+        let tileW: CGFloat = MonitorAdapt.tileWidth
         return HStack(alignment: .bottom, spacing: 8) {
             if model.hudShown(.waveform) || model.hudShown(.histogram) {
                 VStack(spacing: 8) {
@@ -787,7 +788,7 @@ struct LandscapeMonitorView: View {
         let safeBottom = h - insetsBottom - margin
         let fullItem = RailTab.mediumItemHeight        // 51.5 pt at scale 1
         let minItem = 36.0                             // ≈ 0.70 scale: still a readable icon + caption
-        let maxKey: CGFloat = 70                       // iPhone Camera shutter size
+        let maxKey: CGFloat = MonitorAdapt.shutterKey   // 70 pt on iPhone, scaled on iPad
         // Each side gets three items in the space between the safe edge and the key ring. The
         // smaller side (usually the bottom, under the home indicator) decides the item height,
         // so neither side's items ever overlap each other.
@@ -817,7 +818,7 @@ struct LandscapeMonitorView: View {
 
     private func rightRail(insets: EdgeInsets, outerWidth: CGFloat) -> some View {
         GeometryReader { proxy in
-            let w = MonitorGlass.rightRailWidth
+            let w = MonitorAdapt.rightRailWidth
             let h = proxy.size.height                      // full screen height
             let m = Self.railMetrics(screenHeight: h, insetsTop: insets.top, insetsBottom: insets.bottom)
             ZStack {
@@ -839,7 +840,7 @@ struct LandscapeMonitorView: View {
             )
             .frame(width: w, height: h)
         }
-        .frame(width: MonitorGlass.rightRailWidth)
+        .frame(width: MonitorAdapt.rightRailWidth)
         .padding(.trailing, insets.trailing)
         .frame(width: outerWidth, alignment: .trailing)
         .background(MonitorGlass.railSurface)
@@ -1051,7 +1052,7 @@ struct LandscapeMonitorView: View {
     /// not answered, a disabled placeholder shows the transient loading state and disappears
     /// once options arrive.
     private var flashPopup: some View {
-        RightPopupPanel(title: "", width: 152, onClose: { panel = nil }) {
+        RightPopupPanel(title: "", width: 152 * MonitorAdapt.scale, onClose: { panel = nil }) {
             if model.flashChoices.isEmpty {
                 PopupOptionRow(title: model.flashSupported == false ? "—" : "…") { }.disabled(true)
             } else {
@@ -1073,7 +1074,7 @@ struct LandscapeMonitorView: View {
     /// messages inside the card. Failed/loading states temporarily
     /// replace a column with a single unobtrusive dash so no extra phrases are shown.
     private var focusPopup: some View {
-        RightPopupPanel(title: "", width: 268, onClose: { panel = nil }) {
+        RightPopupPanel(title: "", width: 268 * MonitorAdapt.scale, onClose: { panel = nil }) {
             HStack(alignment: .top, spacing: 4) {
                 optionColumn(options: model.focusModeOptions, current: model.focusModeCurrent,
                              disabled: model.focusControlBusy || !model.connected || !model.focusControlEditable) { label in
