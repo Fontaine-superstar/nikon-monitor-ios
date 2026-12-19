@@ -149,7 +149,8 @@ struct ContentView: View {
     /// 画面 / 连拍 / 媒体 / 设置, enlarged and evenly distributed. 连拍 jumps back to 画面 and opens
     /// the drive-mode popup.
     private var pageRail: some View {
-        LeftRailTabs(page: $page, driveActive: model.editingField == .release) {
+        LeftRailTabs(page: $page, driveActive: model.editingField == .release,
+                     outerWidth: MonitorAdapt.pageRailWidth) {
             if page != .picture { page = .picture }
             if model.editingField == .release {
                 model.closeExposure()
@@ -463,11 +464,19 @@ struct SettingsSheet: View {
                 }
         }
         .scrollContentBackground(.hidden)
+        // iPad: keep the grouped form at a comfortable reading width instead of stretching a
+        // toggle row across the whole 1090 pt canvas (HIG: cap content width on regular width).
+        // The page background is applied after the frame so the side margins stay the page bg.
+        .frame(maxWidth: MonitorAdapt.isPad ? 860 : .infinity)
+        .frame(maxWidth: .infinity, alignment: .center)
         .background(MonitorUI.bg)
         // UIKit's inline scroll-host otherwise places its scroll safe-area region above the
         // SwiftUI inset, letting a row scroll under the dock. Disable automatic content-inset
         // adjustment so the inset reserves real, opaque space above the list in both directions.
-        .ignoresSafeArea(edges: .top)
+        // iPhone has no status bar in landscape, so the fixed 36 pt dock can sit at the
+        // physical top. iPad keeps its status bar (time / battery), so the dock must stay
+        // below that safe-area inset or the title and Done overlap the system clock.
+        .ignoresSafeArea(edges: MonitorAdapt.isPad ? [] : .top)
         .onAppear { model.refreshFlash() }
         // Native controls with a 36 pt top dock: a little shorter than the standard ~44 pt nav bar
         // but roomy enough that the larger 19 pt title and Done control do not feel cramped.
@@ -493,6 +502,9 @@ struct SettingsSheet: View {
                 .padding(.horizontal, 9)
             }
             .frame(height: 36)
+            // iPad keeps a system status bar; keep the dock (title + Done) below it instead of
+            // drawing under the clock / battery. iPhone landscape has no status bar.
+            .padding(.top, MonitorAdapt.isPad ? MonitorAdapt.windowTopInset : 0)
             // Opaque so scrolled list rows never show through behind the title/Done. The fixed
             // inset reserves its 36 pt above the List; top safe-area gutter stays the system bg.
             .background(MonitorUI.bg.ignoresSafeArea(edges: .top))

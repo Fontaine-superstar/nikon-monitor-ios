@@ -18,9 +18,9 @@ struct LutPickerPopup: View {
     @StateBox private var confirmRemove = false
     @StateBox private var userEntries: [LutLibrary.Entry] = []
 
-    private let nameWidth: CGFloat = 146
-    private let stripWidth: CGFloat = 62
-    private let rowHeight: CGFloat = 50
+    private var nameWidth: CGFloat { 146 * MonitorAdapt.scale }
+    private var stripWidth: CGFloat { 62 * MonitorAdapt.scale }
+    private var rowHeight: CGFloat { 50 * MonitorAdapt.scale }
     private var totalWidth: CGFloat { nameWidth + stripWidth }
 
     /// Rainbow rim for the selected thumbnail (p2 "Nature" swatch).
@@ -51,7 +51,7 @@ struct LutPickerPopup: View {
                     }
                 }
                 .padding(.top, 4)
-                .padding(.bottom, 52)
+                .padding(.bottom, 52 * MonitorAdapt.scale)
             }
             .mask(VerticalFadeMask(top: 18, bottom: 58))
             .onAppear { scrollToActive(proxy, animated: false) }
@@ -102,7 +102,7 @@ struct LutPickerPopup: View {
         HStack(spacing: 0) {
             Button(action: action) {
                 Text(title)
-                    .font(.system(size: 14.5, weight: .semibold))
+                    .font(.system(size: MonitorAdapt.font(14.5), weight: .semibold))
                     .foregroundColor(active ? .white : Color.white.opacity(0.92))
                     .lineLimit(1).minimumScaleFactor(0.62)
                     .padding(.horizontal, 6)
@@ -132,7 +132,7 @@ struct LutPickerPopup: View {
                         RoundedRectangle(cornerRadius: 5, style: .continuous).fill(swatch.opacity(0.6))
                     }
                 }
-                .frame(width: 40, height: 26)
+                .frame(width: 40 * MonitorAdapt.scale, height: 26 * MonitorAdapt.scale)
                 .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 5, style: .continuous)
@@ -159,9 +159,9 @@ struct LutPickerPopup: View {
                 .disabled(model.activeLut?.file == nil)
         } label: {
             Image(systemName: "square.and.arrow.down")
-                .font(.system(size: 15, weight: .semibold))
+                .font(.system(size: MonitorAdapt.font(15), weight: .semibold))
                 .foregroundColor(.white)
-                .frame(width: 38, height: 38)
+                .frame(width: 38 * MonitorAdapt.scale, height: 38 * MonitorAdapt.scale)
                 .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.black.opacity(0.55)))
                 .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.white.opacity(0.18), lineWidth: 1))
         }

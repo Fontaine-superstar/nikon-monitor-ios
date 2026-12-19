@@ -31,10 +31,10 @@ struct TopBarEditPopup: View {
             VStack(spacing: 0) {
                 if let columnTitle {
                     Text(columnTitle)
-                        .font(.system(size: 10.5, weight: .semibold))
+                        .font(.system(size: MonitorAdapt.font(10.5), weight: .semibold))
                         .foregroundColor(.white.opacity(0.72))
-                        .frame(height: 20)
-                        .padding(.top, 6)
+                        .frame(height: 20 * MonitorAdapt.scale)
+                        .padding(.top, 6 * MonitorAdapt.scale)
                 }
                 dialArea
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -94,10 +94,10 @@ struct TopBarEditPopup: View {
     private var unavailable: some View {
         VStack(spacing: 8) {
             Image(systemName: isBusyReading ? "hourglass" : "lock.slash")
-                .font(.system(size: 22, weight: .semibold))
+                .font(.system(size: MonitorAdapt.font(22), weight: .semibold))
                 .foregroundColor(.white.opacity(0.86))
             Text(isBusyReading ? "正在读取…" : "不可用")
-                .font(.system(size: 15, weight: .semibold))
+                .font(.system(size: MonitorAdapt.font(15), weight: .semibold))
                 .foregroundColor(.white.opacity(0.9))
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -110,13 +110,13 @@ struct TopBarEditPopup: View {
             VStack(spacing: 1) {
                 if !status.isEmpty {
                     Text(status)
-                        .font(.system(size: 10.5, weight: .semibold))
+                        .font(.system(size: MonitorAdapt.font(10.5), weight: .semibold))
                         .foregroundColor(status == "不可用" ? Color.white.opacity(0.86) : MonitorGlass.popupBlue)
                         .lineLimit(1).minimumScaleFactor(0.7)
                 }
                 if !help.isEmpty {
                     Text(help)
-                        .font(.system(size: 9))
+                        .font(.system(size: MonitorAdapt.font(9)))
                         .foregroundColor(.white.opacity(0.62))
                         .multilineTextAlignment(.center)
                         .lineLimit(isWB ? 2 : 3)
@@ -142,9 +142,9 @@ struct DriveExtraDial: View {
     var body: some View {
         VStack(spacing: 0) {
             Text(extra.title)
-                .font(.system(size: 10.5, weight: .semibold))
+                .font(.system(size: MonitorAdapt.font(10.5), weight: .semibold))
                 .foregroundColor(.white.opacity(0.72))
-                .frame(height: 20)
+                .frame(height: 20 * MonitorAdapt.scale)
             ExposureDial(options: extra.labels,
                          selected: Binding(get: { extra.selected }, set: { _ in }),
                          enabled: !model.busy) { index in
@@ -168,7 +168,7 @@ struct ExposureDial: View {
     @StateBox private var dragStartPosition: Double? = nil
     @StateBox private var position: Double = 0
     @StateBox private var confirmed: Int = -1
-    private let pitch: CGFloat = 30
+    private var pitch: CGFloat { 30 * MonitorAdapt.scale }
 
     var body: some View {
         GeometryReader { proxy in
@@ -213,7 +213,7 @@ struct ExposureDial: View {
                         let y = center + CGFloat(i) * pitch - position * pitch
                         if y > -pitch * 1.5, y < h + pitch * 1.5 {
                             Text(options[i])
-                                .font(.system(size: i == candidate ? 21 : 11.5, weight: i == candidate ? .bold : .regular))
+                                .font(.system(size: MonitorAdapt.font(i == candidate ? 21 : 11.5), weight: i == candidate ? .bold : .regular))
                                 .foregroundColor(i == candidate ? .white : Color.white.opacity(0.58))
                                 .monospacedDigit().lineLimit(1).minimumScaleFactor(0.5)
                                 .frame(width: labelEnd, alignment: .trailing)
@@ -301,8 +301,8 @@ struct WhiteBalanceTuningView: View {
     var body: some View {
         VStack(spacing: 6) {
             HStack(spacing: 6) {
-                Text("色温").font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(.white.opacity(0.7)).frame(width: 32, alignment: .leading)
+                Text("色温").font(.system(size: MonitorAdapt.font(11), weight: .semibold))
+                    .foregroundColor(.white.opacity(0.7)).frame(width: 32 * MonitorAdapt.scale, alignment: .leading)
                 if model.wbKelvinWritable {
                     Slider(value: $kelvin, in: kelvinRange, step: kelvinStep) { editing in
                         if !editing { autoApplyKelvin() }
@@ -310,47 +310,47 @@ struct WhiteBalanceTuningView: View {
                     .tint(accent)
                     .disabled(model.busy)
                     Text("\(Int(kelvin.rounded()))K")
-                        .font(.system(size: 12, weight: .bold)).monospacedDigit()
+                        .font(.system(size: MonitorAdapt.font(12), weight: .bold)).monospacedDigit()
                         .foregroundColor(kelvinDirty ? accent : .white)
-                        .frame(width: 48, alignment: .trailing)
+                        .frame(width: 48 * MonitorAdapt.scale, alignment: .trailing)
                 } else {
-                    Text("当前白平衡未提供可写色温").font(.system(size: 10.5))
+                    Text("当前白平衡未提供可写色温").font(.system(size: MonitorAdapt.font(10.5)))
                         .foregroundColor(.white.opacity(0.6))
                     Spacer(minLength: 0)
                 }
             }
-            .frame(height: 26)
+            .frame(height: 26 * MonitorAdapt.scale)
 
             if model.wbTuneAvailable {
                 WhiteBalanceTintPad(ab: $ab, gm: $gm, enabled: !model.busy, onCommit: { autoApplyTint() })
-                    .frame(maxWidth: 166)
-                    .frame(height: 172)
+                    .frame(maxWidth: 166 * MonitorAdapt.scale)
+                    .frame(height: 172 * MonitorAdapt.scale)
                 HStack(spacing: 5) {
-                    Text("偏移").font(.system(size: 11, weight: .semibold))
+                    Text("偏移").font(.system(size: MonitorAdapt.font(11), weight: .semibold))
                         .foregroundColor(.white.opacity(0.7))
                     Text(WhiteBalanceTint.label(amberBlueCell: Int(ab.rounded()), greenMagentaCell: Int(gm.rounded())))
-                        .font(.system(size: 11.5, weight: .bold)).monospacedDigit()
+                        .font(.system(size: MonitorAdapt.font(11.5), weight: .bold)).monospacedDigit()
                         .foregroundColor(tuneDirty ? accent : .white)
                     Spacer(minLength: 0)
                 }
-                .frame(height: 18)
+                .frame(height: 18 * MonitorAdapt.scale)
                 Text("点按 / 拖动网格选择偏移")
-                    .font(.system(size: 9)).foregroundColor(.white.opacity(0.48))
+                    .font(.system(size: MonitorAdapt.font(9))).foregroundColor(.white.opacity(0.48))
                     .frame(maxWidth: .infinity, alignment: .leading)
             } else {
                 HStack(spacing: 6) {
-                    Text("偏移").font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(.white.opacity(0.7)).frame(width: 32, alignment: .leading)
-                    Text("当前白平衡模式不支持偏移微调").font(.system(size: 10.5))
+                    Text("偏移").font(.system(size: MonitorAdapt.font(11), weight: .semibold))
+                        .foregroundColor(.white.opacity(0.7)).frame(width: 32 * MonitorAdapt.scale, alignment: .leading)
+                    Text("当前白平衡模式不支持偏移微调").font(.system(size: MonitorAdapt.font(10.5)))
                         .foregroundColor(.white.opacity(0.6))
                     Spacer(minLength: 0)
                 }
-                .frame(height: 24)
+                .frame(height: 24 * MonitorAdapt.scale)
             }
 
             Spacer(minLength: 0)
             Text(confirmHint)
-                .font(.system(size: 9))
+                .font(.system(size: MonitorAdapt.font(9)))
                 .foregroundColor(dirty ? accent : Color.white.opacity(0.5))
                 .multilineTextAlignment(.center)
                 .lineLimit(2).minimumScaleFactor(0.75)
@@ -483,13 +483,13 @@ struct WhiteBalanceTintPad: View {
                     }
                 }
                 .frame(width: proxy.size.width, height: proxy.size.height)
-                Text("G").font(.system(size: 9, weight: .bold)).foregroundColor(Self.greenTint)
+                Text("G").font(.system(size: MonitorAdapt.font(9), weight: .bold)).foregroundColor(Self.greenTint)
                     .position(x: cx, y: max(6, oy - margin * 0.62))
-                Text("M").font(.system(size: 9, weight: .bold)).foregroundColor(Self.magentaTint)
+                Text("M").font(.system(size: MonitorAdapt.font(9), weight: .bold)).foregroundColor(Self.magentaTint)
                     .position(x: cx, y: min(proxy.size.height - 6, oy + side + margin * 0.62))
-                Text("B").font(.system(size: 9, weight: .bold)).foregroundColor(Self.blueTint)
+                Text("B").font(.system(size: MonitorAdapt.font(9), weight: .bold)).foregroundColor(Self.blueTint)
                     .position(x: max(6, ox - margin * 0.62), y: cy)
-                Text("A").font(.system(size: 9, weight: .bold)).foregroundColor(Self.amberTint)
+                Text("A").font(.system(size: MonitorAdapt.font(9), weight: .bold)).foregroundColor(Self.amberTint)
                     .position(x: min(proxy.size.width - 6, ox + side + margin * 0.62), y: cy)
             }
             .contentShape(Rectangle())

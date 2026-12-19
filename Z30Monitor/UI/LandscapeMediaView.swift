@@ -11,8 +11,8 @@ struct LandscapeMediaView: View {
             let insets = proxy.safeAreaInsets
             HStack(spacing: 0) {
                 slotColumn(top: insets.top, bottom: insets.bottom)
-                    .frame(width: 150, alignment: .topLeading)
-                    .frame(minWidth: 150, idealWidth: 150, maxWidth: 150, maxHeight: .infinity, alignment: .topLeading)
+                    .frame(width: 150 * MonitorAdapt.scale, alignment: .topLeading)
+                    .frame(minWidth: 150 * MonitorAdapt.scale, idealWidth: 150 * MonitorAdapt.scale, maxWidth: 150 * MonitorAdapt.scale, maxHeight: .infinity, alignment: .topLeading)
                     .layoutPriority(2)
                     .clipped()
                 Divider().overlay(MonitorGlass.border).frame(width: 1)
@@ -44,22 +44,22 @@ struct LandscapeMediaView: View {
     private func slotColumn(top: CGFloat, bottom: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             Text("卡槽选择")
-                .font(.system(size: 15, weight: .semibold))
+                .font(.system(size: MonitorAdapt.font(15), weight: .semibold))
                 .foregroundColor(.white)
-                .padding(.horizontal, 14).padding(.top, top + 14).padding(.bottom, 10)
+                .padding(.horizontal, 14 * MonitorAdapt.scale).padding(.top, top + 14 * MonitorAdapt.scale).padding(.bottom, 10 * MonitorAdapt.scale)
             if model.mediaStorages.isEmpty {
                 Text(model.connected ? (model.mediaLoading ? "正在读取卡槽…" : "未发现存储卡") : "未连接相机")
-                    .font(.system(size: 12)).foregroundColor(MonitorUI.secondaryText)
-                    .padding(.horizontal, 14).padding(.top, 4)
+                    .font(.system(size: MonitorAdapt.font(12))).foregroundColor(MonitorUI.secondaryText)
+                    .padding(.horizontal, 14 * MonitorAdapt.scale).padding(.top, 4)
                 Spacer(minLength: 0)
             } else {
                 ScrollView(showsIndicators: false) {
-                    VStack(spacing: 6) {
+                    VStack(spacing: 6 * MonitorAdapt.scale) {
                         ForEach(Array(model.mediaStorages.enumerated()), id: \.element.id) { index, slot in
                             slotRow(index: index, slot: slot, selected: slot.id == model.mediaStorageId)
                         }
                     }
-                    .padding(.horizontal, 8)
+                    .padding(.horizontal, 8 * MonitorAdapt.scale)
                 }
             }
         }
@@ -70,13 +70,13 @@ struct LandscapeMediaView: View {
         // Let the material lane run through the bottom safe area too. Without this, the
         // slot column ended at the safe-area guide and left a short dark rectangle beneath it
         // while the page background (not the selected-slot material) showed through.
-        .frame(width: 150, alignment: .topLeading)
+        .frame(width: 150 * MonitorAdapt.scale, alignment: .topLeading)
         .frame(maxHeight: .infinity, alignment: .topLeading)
         // Fill below the content's safe-area rectangle via an explicit extended material layer;
         // this is not dependent on GeometryReader gaining height from ignoresSafeArea (Canvas /
         // geometry proposals remain safe-area-sized in the enclosing page ZStack).
         .background(alignment: .top) {
-            Rectangle().fill(.regularMaterial).frame(width: 150)
+            Rectangle().fill(.regularMaterial).frame(width: 150 * MonitorAdapt.scale)
                 .frame(maxHeight: .infinity, alignment: .top)
                 .padding(.bottom, -bottom)
                 .ignoresSafeArea(edges: .bottom)
@@ -91,28 +91,28 @@ struct LandscapeMediaView: View {
         Button { model.selectMediaStorage(slot.id) } label: {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
-                    Image(systemName: "sdcard.fill").font(.system(size: 14, weight: .semibold))
+                    Image(systemName: "sdcard.fill").font(.system(size: MonitorAdapt.font(14), weight: .semibold))
                         .foregroundColor(selected ? MonitorUI.cyan : .white.opacity(0.75))
-                    Text("卡 \(index + 1)").font(.system(size: 14, weight: .semibold))
+                    Text("卡 \(index + 1)").font(.system(size: MonitorAdapt.font(14), weight: .semibold))
                         .foregroundColor(selected ? MonitorUI.cyan : .white)
                     Spacer(minLength: 0)
                     if selected {
-                        Image(systemName: "checkmark.circle.fill").font(.system(size: 14))
+                        Image(systemName: "checkmark.circle.fill").font(.system(size: MonitorAdapt.font(14)))
                             .foregroundColor(MonitorUI.cyan)
                     }
                 }
                 if !slot.info.label.isEmpty {
-                    Text(slot.info.label).font(.system(size: 11)).foregroundColor(.white.opacity(0.72))
+                    Text(slot.info.label).font(.system(size: MonitorAdapt.font(11))).foregroundColor(.white.opacity(0.72))
                         .lineLimit(1).minimumScaleFactor(0.7)
                 }
                 Text("余 \(MonitorModel.byteText(slot.info.freeBytes)) / \(MonitorModel.byteText(slot.info.totalBytes))")
-                    .font(.system(size: 10)).monospacedDigit().foregroundColor(.white.opacity(0.58))
+                    .font(.system(size: MonitorAdapt.font(10))).monospacedDigit().foregroundColor(.white.opacity(0.58))
                     .lineLimit(1).minimumScaleFactor(0.75)
                 if let n = slot.info.freeImages {
-                    Text("剩余 \(n) 张").font(.system(size: 10)).foregroundColor(.white.opacity(0.58))
+                    Text("剩余 \(n) 张").font(.system(size: MonitorAdapt.font(10))).foregroundColor(.white.opacity(0.58))
                 }
             }
-            .padding(.horizontal, 10).padding(.vertical, 9)
+            .padding(.horizontal, 10 * MonitorAdapt.scale).padding(.vertical, 9 * MonitorAdapt.scale)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -136,21 +136,21 @@ struct LandscapeMediaView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("图像").font(.system(size: 16, weight: .semibold)).foregroundColor(.white)
+                    Text("图像").font(.system(size: MonitorAdapt.font(16), weight: .semibold)).foregroundColor(.white)
                     if let id = model.mediaStorageId,
                        let index = model.mediaStorages.firstIndex(where: { $0.id == id }) {
                         Text("卡 \(index + 1) · \(model.mediaItems.count) 项")
-                            .font(.system(size: 11)).foregroundColor(MonitorUI.secondaryText)
+                            .font(.system(size: MonitorAdapt.font(11))).foregroundColor(MonitorUI.secondaryText)
                     }
                 }
                 if model.mediaLoading { ProgressView().controlSize(.small).tint(MonitorGlass.cyan) }
                 Spacer()
                 if !model.mediaNotice.isEmpty {
-                    Text(model.mediaNotice).font(.system(size: 11)).foregroundColor(MonitorUI.secondaryText).lineLimit(1)
+                    Text(model.mediaNotice).font(.system(size: MonitorAdapt.font(11))).foregroundColor(MonitorUI.secondaryText).lineLimit(1)
                 }
                 Button { model.refreshMediaLibrary() } label: {
-                    Image(systemName: "arrow.clockwise").font(.system(size: 13, weight: .semibold)).foregroundColor(.white)
-                        .frame(width: 36, height: 36).contentShape(Circle())
+                    Image(systemName: "arrow.clockwise").font(.system(size: MonitorAdapt.font(13), weight: .semibold)).foregroundColor(.white)
+                        .frame(width: 36 * MonitorAdapt.scale, height: 36 * MonitorAdapt.scale).contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .disabled(!model.connected || model.mediaLoading)
@@ -159,12 +159,12 @@ struct LandscapeMediaView: View {
             if model.mediaItems.isEmpty && !model.mediaLoading {
                 Spacer()
                 Text(model.connected ? "存储卡中没有可显示的文件" : "连接相机后可浏览存储卡中的图像")
-                    .font(.system(size: 12)).foregroundColor(MonitorUI.secondaryText)
+                    .font(.system(size: MonitorAdapt.font(12))).foregroundColor(MonitorUI.secondaryText)
                     .frame(maxWidth: .infinity)
                 Spacer()
             } else {
                 ScrollView(showsIndicators: false) {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: MonitorAdapt.isPad ? 170 : 130, maximum: MonitorAdapt.isPad ? 250 : 190), spacing: 10)], alignment: .leading, spacing: 10) {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: MonitorAdapt.isPad ? 220 : 130, maximum: MonitorAdapt.isPad ? 330 : 190), spacing: 10 * MonitorAdapt.scale)], alignment: .leading, spacing: 10 * MonitorAdapt.scale) {
                         ForEach(model.mediaItems, id: \.handle) { info in
                             MediaCell(info: info, image: model.mediaThumbnails[info.handle]) {
                                 withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
@@ -177,9 +177,9 @@ struct LandscapeMediaView: View {
                 }
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.top, top + 10)
-        .padding(.bottom, bottom + 10)
+        .padding(.horizontal, 16 * MonitorAdapt.scale)
+        .padding(.top, top + 10 * MonitorAdapt.scale)
+        .padding(.bottom, bottom + 10 * MonitorAdapt.scale)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 }
@@ -209,27 +209,27 @@ struct MediaCell: View {
                 RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.06))
                 if let image {
                     Image(decorative: image, scale: 1).resizable().scaledToFill()
-                        .frame(maxWidth: .infinity).frame(height: 96).clipShape(RoundedRectangle(cornerRadius: 8))
+                        .frame(maxWidth: .infinity).frame(height: 96 * MonitorAdapt.scale).clipShape(RoundedRectangle(cornerRadius: 8))
                 } else {
                     Image(systemName: info.isVideo ? "video.fill" : "photo")
-                        .font(.system(size: 22)).foregroundColor(MonitorUI.mutedText)
-                        .frame(height: 96)
+                        .font(.system(size: MonitorAdapt.font(22))).foregroundColor(MonitorUI.mutedText)
+                        .frame(height: 96 * MonitorAdapt.scale)
                 }
                 if info.isVideo {
-                    Text("VIDEO").font(.system(size: 8, weight: .bold)).foregroundColor(.white)
+                    Text("VIDEO").font(.system(size: MonitorAdapt.font(8), weight: .bold)).foregroundColor(.white)
                         .padding(.horizontal, 5).padding(.vertical, 2)
                         .background(Capsule().fill(Color.black.opacity(0.6)))
                         .padding(4)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
                 }
             }
-            .frame(height: 96)
+            .frame(height: 96 * MonitorAdapt.scale)
             .matchedGeometryEffect(id: "mediaHero-\(info.handle)", in: heroNamespace, isSource: model.mediaPreview == nil)
             .contentShape(Rectangle())
             .onTapGesture(perform: onTap)
-            Text(info.name).font(.system(size: 9, weight: .medium)).foregroundColor(.white)
+            Text(info.name).font(.system(size: MonitorAdapt.font(9), weight: .medium)).foregroundColor(.white)
                 .lineLimit(1).truncationMode(.middle)
-            Text(MonitorModel.byteText(Int64(info.size))).font(.system(size: 8.5)).monospacedDigit()
+            Text(MonitorModel.byteText(Int64(info.size))).font(.system(size: MonitorAdapt.font(8.5))).monospacedDigit()
                 .foregroundColor(MonitorUI.secondaryText)
         }
         .accessibilityElement(children: .ignore)
@@ -478,14 +478,14 @@ struct MediaPreviewOverlay: View {
             if preview.loading && (preview.image == nil || incomingOpacity < 1 && retainedImage == nil) {
                 VStack(spacing: 8) {
                     ProgressView().tint(.white)
-                    Text("正在读取…").font(.system(size: 13, weight: .medium)).foregroundColor(.white)
+                    Text("正在读取…").font(.system(size: MonitorAdapt.font(13), weight: .medium)).foregroundColor(.white)
                 }
                 .padding(.horizontal, 18).padding(.vertical, 12)
                 .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
             } else if !preview.loading && preview.image == nil {
                 VStack(spacing: 10) {
-                    Image(systemName: "photo").font(.system(size: 38)).foregroundColor(.white.opacity(0.45))
-                    Text(preview.message ?? "无法显示").font(.system(size: 12)).foregroundColor(.white.opacity(0.86))
+                    Image(systemName: "photo").font(.system(size: MonitorAdapt.font(38))).foregroundColor(.white.opacity(0.45))
+                    Text(preview.message ?? "无法显示").font(.system(size: MonitorAdapt.font(12))).foregroundColor(.white.opacity(0.86))
                         .multilineTextAlignment(.center).padding(.horizontal, 32)
                 }
             }
@@ -494,56 +494,56 @@ struct MediaPreviewOverlay: View {
 
     @ViewBuilder private func chrome(_ preview: MonitorModel.MediaPreview) -> some View {
         VStack(spacing: 0) {
-            HStack(spacing: 10) {
+            HStack(spacing: 10 * MonitorAdapt.scale) {
                 Button(action: onClose) {
-                    Image(systemName: "xmark").font(.system(size: 14, weight: .bold)).foregroundColor(.white)
-                        .frame(width: 44, height: 44)
+                    Image(systemName: "xmark").font(.system(size: MonitorAdapt.font(14), weight: .bold)).foregroundColor(.white)
+                        .frame(width: 44 * MonitorAdapt.scale, height: 44 * MonitorAdapt.scale)
                         .background(.regularMaterial, in: Circle())
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("关闭全屏预览")
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(preview.info.name).font(.system(size: 13, weight: .semibold)).foregroundColor(.white)
+                    Text(preview.info.name).font(.system(size: MonitorAdapt.font(13), weight: .semibold)).foregroundColor(.white)
                         .lineLimit(1).truncationMode(.middle)
                     if preview.loading {
-                        Text("正在读取…").font(.system(size: 10)).foregroundColor(.white.opacity(0.72)).lineLimit(1)
+                        Text("正在读取…").font(.system(size: MonitorAdapt.font(10))).foregroundColor(.white.opacity(0.72)).lineLimit(1)
                     }
                 }
                 Spacer(minLength: 8)
                 if let index = model.mediaPreviewIndex {
-                    Text("\(index + 1) / \(model.mediaItems.count)").font(.system(size: 11, weight: .semibold))
+                    Text("\(index + 1) / \(model.mediaItems.count)").font(.system(size: MonitorAdapt.font(11), weight: .semibold))
                         .monospacedDigit().foregroundColor(.white)
-                        .padding(.horizontal, 9).frame(height: 28)
+                        .padding(.horizontal, 9 * MonitorAdapt.scale).frame(height: 28 * MonitorAdapt.scale)
                         .background(.regularMaterial, in: Capsule())
                 }
                 Spacer(minLength: 8)
                 Button(action: onSave) { Label("保存到相册", systemImage: "square.and.arrow.down") }
-                    .buttonStyle(.borderedProminent).controlSize(.small)
+                    .buttonStyle(.borderedProminent).controlSize(MonitorAdapt.isPad ? .regular : .small)
                     .disabled(preview.shareData == nil || preview.loading)
                     .accessibilityHint("直接存入系统照片，无需再次选择")
                 Button(action: onShare) { Label("共享", systemImage: "square.and.arrow.up") }
-                    .buttonStyle(.bordered).controlSize(.small)
+                    .buttonStyle(.bordered).controlSize(MonitorAdapt.isPad ? .regular : .small)
                     .disabled(preview.shareData == nil || preview.loading)
                     .accessibilityHint("打开系统共享表单：隔空投送、存储到文件、发送给其他 App")
             }
-            .padding(.horizontal, 20)
+            .padding(.horizontal, 20 * MonitorAdapt.scale)
             .padding(.top, windowInsets.top + 10)
-            .padding(.bottom, 8)
+            .padding(.bottom, 8 * MonitorAdapt.scale)
             Spacer(minLength: 0)
-            HStack(spacing: 14) {
+            HStack(spacing: 14 * MonitorAdapt.scale) {
                 Button { model.stepMediaPreview(-1) } label: {
                     Label("上一张", systemImage: "chevron.left")
                 }
-                .buttonStyle(.bordered).controlSize(.regular)
+                .buttonStyle(.bordered).controlSize(MonitorAdapt.isPad ? .large : .regular)
                 .disabled(model.mediaPreviewIndex == nil || (model.mediaPreviewIndex ?? 0) <= 0)
                 .accessibilityLabel("上一张照片")
                 Text(preview.info.isVideo ? "视频" : "照片")
-                    .font(.system(size: 11, weight: .semibold)).foregroundColor(.white.opacity(0.65))
+                    .font(.system(size: MonitorAdapt.font(11), weight: .semibold)).foregroundColor(.white.opacity(0.65))
                 Button { model.stepMediaPreview(1) } label: {
                     Label("下一张", systemImage: "chevron.right")
                 }
-                .buttonStyle(.bordered).controlSize(.regular)
+                .buttonStyle(.bordered).controlSize(MonitorAdapt.isPad ? .large : .regular)
                 .disabled(model.mediaPreviewIndex == nil || (model.mediaPreviewIndex ?? 0) + 1 >= model.mediaItems.count)
                 .accessibilityLabel("下一张照片")
             }

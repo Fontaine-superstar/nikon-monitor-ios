@@ -57,11 +57,10 @@ struct LandscapeMonitorView: View {
             // gutter, and the interactive rail content is inset away from the notch / island.
             let gutter = max(windowSafeInsets.leading, windowSafeInsets.trailing)
             let railOuter = max(MonitorAdapt.railWidth, MonitorAdapt.rightRailWidth) + gutter
-            // Picture + HUD (everything in the centre ZStack) shift left as one unit; rails do not.
-            let railLeftShift = max(0, Self.previewLeftShift)
-            let effectiveRailOuter = railOuter - railLeftShift
             HStack(spacing: 0) {
-                leftRail(insets: windowSafeInsets, outerWidth: max(MonitorAdapt.railWidth, effectiveRailOuter))
+                // Same outer width as the 媒体 / 设置 page rail, so switching pages never
+                // changes the rail's width. iPhone keeps its 14 pt leftward preview nudge.
+                leftRail(insets: windowSafeInsets, outerWidth: MonitorAdapt.leftRailOuter(gutter: gutter))
                 ZStack {
                     MonitorUI.voidBlack
                     liveFrame
@@ -235,7 +234,7 @@ struct LandscapeMonitorView: View {
                 } else {
                     chromeHidden.toggle()
                 }
-            }) {
+            }, outerWidth: outerWidth, leadingInset: insets.leading) {
                 panel = nil
                 if model.editingField == .release {
                     model.closeExposure()
@@ -243,8 +242,7 @@ struct LandscapeMonitorView: View {
                     model.loadProperty(.release)
                 }
             }
-            .frame(width: MonitorGlass.railWidth)
-            .padding(.leading, insets.leading)
+            .frame(width: outerWidth)
         }
         .frame(width: outerWidth, alignment: .leading)
     }
@@ -375,7 +373,7 @@ struct LandscapeMonitorView: View {
             if stage.active { ProgressView().controlSize(.mini).tint(MonitorUI.cyan) }
             else if case .saved = stage { Image(systemName: "checkmark.circle.fill").foregroundColor(MonitorUI.live) }
             else { Image(systemName: "exclamationmark.triangle.fill").foregroundColor(MonitorUI.warning) }
-            Text(stage.title).font(.system(size: 11, weight: .semibold)).foregroundColor(.white)
+            Text(stage.title).font(.system(size: MonitorAdapt.font(11), weight: .semibold)).foregroundColor(.white)
                 .lineLimit(2).minimumScaleFactor(0.8)
         }
         .padding(.horizontal, 11).padding(.vertical, 6)
@@ -422,7 +420,7 @@ struct LandscapeMonitorView: View {
                 }
                 .padding(.trailing, 2)
             }
-            .padding(.horizontal, 8).padding(.vertical, 5)
+            .padding(.horizontal, 8 * MonitorAdapt.scale).padding(.vertical, 5 * MonitorAdapt.scale)
             .frame(width: geo.size.width, alignment: .leading)
         }
         .frame(height: 46 * MonitorAdapt.scale)
@@ -507,7 +505,7 @@ struct LandscapeMonitorView: View {
                     .opacity(0.9)
                     .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
             }
-            Text(title).font(.system(size: 10, weight: .bold)).foregroundColor(.white.opacity(on ? 1 : 0.5))
+            Text(title).font(.system(size: MonitorAdapt.font(10), weight: .bold)).foregroundColor(.white.opacity(on ? 1 : 0.5))
                 .padding(6)
                 .background(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
@@ -558,9 +556,9 @@ struct LandscapeMonitorView: View {
             return "—"
         }()
         return VStack(alignment: .leading, spacing: 2) {
-            Text(title).font(.system(size: 9.5, weight: .bold)).foregroundColor(.white)
+            Text(title).font(.system(size: MonitorAdapt.font(9.5), weight: .bold)).foregroundColor(.white)
                 .lineLimit(1).minimumScaleFactor(0.75)
-            Text(value).font(.system(size: 15, weight: .bold, design: .rounded)).monospacedDigit()
+            Text(value).font(.system(size: MonitorAdapt.font(15), weight: .bold, design: .rounded)).monospacedDigit()
                 .foregroundColor(.white).lineLimit(1).minimumScaleFactor(0.55)
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
@@ -569,7 +567,7 @@ struct LandscapeMonitorView: View {
                 }
             }
             .frame(height: 4)
-            Text(capacityLine).font(.system(size: 8, weight: .medium)).monospacedDigit()
+            Text(capacityLine).font(.system(size: MonitorAdapt.font(8), weight: .medium)).monospacedDigit()
                 .foregroundColor(.white.opacity(0.82)).lineLimit(1).minimumScaleFactor(0.35)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -608,12 +606,12 @@ struct LandscapeMonitorView: View {
 
     private var formatTile: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text("视频/照片格式").font(.system(size: 10, weight: .bold)).foregroundColor(.white)
+            Text("视频/照片格式").font(.system(size: MonitorAdapt.font(10), weight: .bold)).foregroundColor(.white)
                 .padding(.bottom, 2)
             ForEach(Array(formatLines.prefix(4).enumerated()), id: \.offset) { _, line in
-                Text(line).font(.system(size: 8.5, weight: .medium)).monospacedDigit()
+                Text(line).font(.system(size: MonitorAdapt.font(8.5), weight: .medium)).monospacedDigit()
                     .foregroundColor(.white.opacity(0.82)).lineLimit(1).minimumScaleFactor(0.7)
-                    .frame(height: 10)
+                    .frame(height: MonitorAdapt.font(10))
             }
             Spacer(minLength: 0)
         }
@@ -631,9 +629,9 @@ struct LandscapeMonitorView: View {
         let audio = model.cameraMetadata?.audio
         return VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 3) {
-                Text("麦克风信息").font(.system(size: 10, weight: .bold)).foregroundColor(.white)
+                Text("麦克风信息").font(.system(size: MonitorAdapt.font(10), weight: .bold)).foregroundColor(.white)
                 Spacer(minLength: 0)
-                Text(audio == nil ? "—" : "相机").font(.system(size: 7.5, weight: .semibold)).foregroundColor(.white.opacity(0.55))
+                Text(audio == nil ? "—" : "相机").font(.system(size: MonitorAdapt.font(7.5), weight: .semibold)).foregroundColor(.white.opacity(0.55))
             }
             if let audio {
                 ForEach(0..<2, id: \.self) { i in
@@ -641,8 +639,8 @@ struct LandscapeMonitorView: View {
                     let peak = i == 0 ? audio.peakLeft : audio.peakRight
                     let db = NikonLiveMetadata.Audio.decibels(segment: segment)
                     HStack(spacing: 3) {
-                        Text(i == 0 ? "L" : "R").font(.system(size: 8, weight: .semibold)).monospacedDigit()
-                            .foregroundColor(.white.opacity(0.65)).frame(width: 7, alignment: .leading)
+                        Text(i == 0 ? "L" : "R").font(.system(size: MonitorAdapt.font(8), weight: .semibold)).monospacedDigit()
+                            .foregroundColor(.white.opacity(0.65)).frame(width: 7 * MonitorAdapt.scale, alignment: .leading)
                         GeometryReader { geo in
                             ZStack(alignment: .leading) {
                                 Capsule().fill(Color.white.opacity(0.22))
@@ -653,15 +651,15 @@ struct LandscapeMonitorView: View {
                                     .offset(x: max(0, geo.size.width * CGFloat(peak) / CGFloat(NikonLiveMetadata.Audio.maximumSegment) - 1))
                             }
                         }
-                        .frame(height: 5)
-                        Text("\(Int(db.rounded()))").font(.system(size: 7.5, weight: .medium)).monospacedDigit()
-                            .foregroundColor(.white.opacity(0.72)).frame(width: 18, alignment: .trailing)
+                        .frame(height: 5 * MonitorAdapt.scale)
+                        Text("\(Int(db.rounded()))").font(.system(size: MonitorAdapt.font(7.5), weight: .medium)).monospacedDigit()
+                            .foregroundColor(.white.opacity(0.72)).frame(width: 18 * MonitorAdapt.scale, alignment: .trailing)
                     }
-                    .frame(height: 9)
+                    .frame(height: 9 * MonitorAdapt.scale)
                 }
             } else {
                 Text(model.hasFrame ? "相机未报告音频" : "等待相机画面")
-                    .font(.system(size: 8.5, weight: .medium)).foregroundColor(.white.opacity(0.75))
+                    .font(.system(size: MonitorAdapt.font(8.5), weight: .medium)).foregroundColor(.white.opacity(0.75))
                     .lineLimit(2).minimumScaleFactor(0.7)
                 Spacer(minLength: 0)
             }
@@ -699,17 +697,17 @@ struct LandscapeMonitorView: View {
         if model.connecting {
             ProgressView().controlSize(.small).tint(MonitorGlass.cyan)
             Text("正在连接相机…")
-                .font(.system(size: 11, weight: .medium)).foregroundColor(.white).lineLimit(1)
+                .font(.system(size: MonitorAdapt.font(11), weight: .medium)).foregroundColor(.white).lineLimit(1)
         } else if model.connected {
             Circle().fill(MonitorUI.live).frame(width: 7, height: 7)
             Text(model.monitoring ? "等待相机画面…" : "\(model.cameraModel) 已连接")
-                .font(.system(size: 11, weight: .medium)).foregroundColor(.white).lineLimit(1)
+                .font(.system(size: MonitorAdapt.font(11), weight: .medium)).foregroundColor(.white).lineLimit(1)
         } else if model.cameraDenied {
             Circle().fill(MonitorUI.warning).frame(width: 7, height: 7)
-            Text("相机权限被拒绝").font(.system(size: 11, weight: .medium)).foregroundColor(MonitorUI.warning)
+            Text("相机权限被拒绝").font(.system(size: MonitorAdapt.font(11), weight: .medium)).foregroundColor(MonitorUI.warning)
         } else {
             Circle().fill(MonitorUI.mutedText).frame(width: 7, height: 7)
-            Text("USB 未连接 · 显示示例画面").font(.system(size: 11, weight: .medium)).foregroundColor(.white)
+            Text("USB 未连接 · 显示示例画面").font(.system(size: MonitorAdapt.font(11), weight: .medium)).foregroundColor(.white)
         }
     }
 
@@ -732,14 +730,14 @@ struct LandscapeMonitorView: View {
     }
 
     private func stalledBadge(_ stalled: Int) -> some View {
-        Text("画面停留 \(stalled) 秒").font(.system(size: 10, weight: .bold)).monospacedDigit()
+        Text("画面停留 \(stalled) 秒").font(.system(size: MonitorAdapt.font(10), weight: .bold)).monospacedDigit()
             .foregroundColor(MonitorUI.warning)
             .padding(.horizontal, 8).padding(.vertical, 3)
             .background(Capsule().fill(MonitorGlass.chipSurface).overlay(Capsule().stroke(MonitorUI.warning, lineWidth: 1)))
     }
 
     private func recBadge(_ rec: String) -> some View {
-        Text(rec).font(.system(size: 10, weight: .bold)).monospacedDigit()
+        Text(rec).font(.system(size: MonitorAdapt.font(10), weight: .bold)).monospacedDigit()
             .foregroundColor(model.recording == .recording ? .white : MonitorUI.warning)
             .padding(.horizontal, 8).padding(.vertical, 3)
             .background(Capsule().fill(model.recording == .recording ? MonitorUI.red.opacity(0.85) : MonitorGlass.chipSurface)
@@ -786,8 +784,8 @@ struct LandscapeMonitorView: View {
         let margin: CGFloat = 4
         let safeTop = insetsTop + margin
         let safeBottom = h - insetsBottom - margin
-        let fullItem = RailTab.mediumItemHeight        // 51.5 pt at scale 1
-        let minItem = 36.0                             // ≈ 0.70 scale: still a readable icon + caption
+        let fullItem = RailTab.mediumItemHeight        // 51.5 pt at scale 1, 77.25 pt on iPad
+        let minItem = 36 * MonitorAdapt.scale           // ≈ 0.70 scale: still a readable icon + caption
         let maxKey: CGFloat = MonitorAdapt.shutterKey   // 70 pt on iPhone, scaled on iPad
         // Each side gets three items in the space between the safe edge and the key ring. The
         // smaller side (usually the bottom, under the home indicator) decides the item height,
@@ -802,7 +800,7 @@ struct LandscapeMonitorView: View {
         if item < minItem {
             item = minItem
             // Solve sideSpace(key) == 3 * item for key (bottom side is the binding one).
-            key = max(44, h - 2 * (safeBottom - h / 2 + margin) - 3 * item - 2 * margin)
+            key = max(44 * MonitorAdapt.scale, h - 2 * (safeBottom - h / 2 + margin) - 3 * item - 2 * margin)
             key = min(maxKey, key)
         }
         let scale = min(1, (item - 0.5) / (fullItem - 0.5))
@@ -1205,7 +1203,7 @@ struct CompositionOverlay: View {
                 ctx.fill(gap, with: .color(colour))
                 if let pitchDegrees {
                     let label = Text("\(String(format: "%+.0f°", rollDegrees))  ·  俯仰 \(String(format: "%+.0f°", pitchDegrees))")
-                        .font(.system(size: 10, weight: .semibold, design: .rounded)).monospacedDigit()
+                        .font(.system(size: MonitorAdapt.font(10), weight: .semibold, design: .rounded)).monospacedDigit()
                         .foregroundColor(colour)
                     // Canvas text bypasses TextRenderer, so draw a black glyph outline here too.
                     let p = CGPoint(x: c.x, y: c.y + 14)
@@ -1219,7 +1217,7 @@ struct CompositionOverlay: View {
                 }
             } else if level {
                 let label = Text(verbatim: "相机未提供水平仪数据")
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(.system(size: MonitorAdapt.font(10), weight: .semibold))
                     .foregroundColor(.white.opacity(0.78))
                 let p = CGPoint(x: r.midX, y: r.midY + 14)
                 let ink = label.foregroundColor(.black)

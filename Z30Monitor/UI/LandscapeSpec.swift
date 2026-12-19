@@ -17,7 +17,12 @@ import SwiftUI
 /// size & spacing adapt to the regular size class.
 enum MonitorAdapt {
     static var isPad: Bool { UIDevice.current.userInterfaceIdiom == .pad }
-    static let padScale: CGFloat = 1.22
+    /// iPad Pro 11" is still a compact-height, regular-width screen in landscape. The iPhone
+    /// landscape artboard was tuned for a 375 pt tall phone; on the iPad's 834 pt tall canvas the
+    /// same point sizes look noticeably undersized, so the touch chrome (rails, tiles, popups,
+    /// dials, media grid) is scaled 1.5x. Every control keeps its layout role; only the size &
+    /// spacing follow the bigger display (Apple HIG: adapt the content, not just stretch it).
+    static let padScale: CGFloat = 1.5
     /// UI scale for the monitor chrome (1 on iPhone).
     static var scale: CGFloat { isPad ? padScale : 1 }
 
@@ -28,6 +33,35 @@ enum MonitorAdapt {
     static var tileHeight: CGFloat { 64 * scale }
     /// Shutter-key cap of the right rail (iPhone Camera's 70 pt) — also the scale base.
     static var shutterKey: CGFloat { 70 * scale }
+    /// Scaled font size helper for the landscape chrome (keeps the iPhone artboard untouched).
+    static func font(_ base: CGFloat) -> CGFloat { base * scale }
+    /// Leftward nudge of the picture + HUD on the phone only. On the iPad the two side rails
+    /// take the same outer width, so the preview is centred and no shift is applied.
+    static var previewLeftShift: CGFloat { isPad ? 0 : 14 }
+
+    /// Outer width of the left rail column: the wider (right) rail plus the horizontal safe-area
+    /// gutter, minus the phone-only left shift. Used by the 画面 page AND the 媒体 / 设置 page so
+    /// the rail never changes width or position when switching pages.
+    static func leftRailOuter(gutter: CGFloat) -> CGFloat {
+        max(railWidth, max(railWidth, rightRailWidth) + gutter - previewLeftShift)
+    }
+
+    /// Width of the left rail column on the 媒体 / 设置 pages. The page HStack is already inset
+    /// by the safe area on iPhone, so only the plain rail width is needed there; on iPad there
+    /// is no horizontal gutter, and the column matches the 画面 page's outer rail exactly.
+    static var pageRailWidth: CGFloat {
+        isPad ? leftRailOuter(gutter: 0) : rightRailWidth - previewLeftShift
+    }
+
+    /// Real UIKit top safe-area inset of the key window (status bar height on iPad,
+    /// Dynamic Island gutter on iPhone). SwiftUI reports zero inside the full-bleed root.
+    static var windowTopInset: CGFloat {
+        let windows = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap { $0.windows }
+        let window = windows.first(where: { $0.isKeyWindow }) ?? windows.first
+        return window?.safeAreaInsets.top ?? 0
+    }
 }
 
 /// Glass surfaces / tokens for the landscape spec.
@@ -159,16 +193,17 @@ struct RailTab: View {
     let action: () -> Void
 
     /// Total height of a right-rail item (icon tile + gap + caption) at `medium` size.
-    static var mediumItemHeight: CGFloat { 38 + 0.5 + 13 }
+    static var mediumItemHeight: CGFloat { (38 + 0.5 + 13) * MonitorAdapt.scale }
 
     var body: some View {
         let k = mediumScale * MonitorAdapt.scale
-        let iconSize: CGFloat = compact ? 16 : (medium ? 22 * k : (large ? 23 : 18))
-        let tileW: CGFloat = compact ? 34 : (medium ? 46 * k : (large ? 46 : 38))
-        let tileH: CGFloat = compact ? 26 : (medium ? 38 * k : (large ? 40 : 32))
-        let corner: CGFloat = compact ? 8 : (medium ? 11 * k : (large ? 12 : 10))
-        let gap: CGFloat = compact ? 2 : (medium ? 0.5 : (large ? 5 : 4))
-        let capSize: CGFloat = compact ? 8.5 : (medium ? 10.5 * k : (large ? 10.5 : 9))
+        let scale = MonitorAdapt.scale
+        let iconSize: CGFloat = compact ? 16 : (medium ? 22 * k : (large ? 23 * scale : 18))
+        let tileW: CGFloat = compact ? 34 : (medium ? 46 * k : (large ? 46 * scale : 38))
+        let tileH: CGFloat = compact ? 26 : (medium ? 38 * k : (large ? 40 * scale : 32))
+        let corner: CGFloat = compact ? 8 : (medium ? 11 * k : (large ? 12 * scale : 10))
+        let gap: CGFloat = compact ? 2 : (medium ? 0.5 * scale : (large ? 5 * scale : 4))
+        let capSize: CGFloat = compact ? 8.5 : (medium ? 10.5 * k : (large ? 10.5 * scale : 9))
         let boxW: CGFloat = (width ?? (compact ? 46 : (medium ? 62 : (large ? 50 : 46)))) * MonitorAdapt.scale
         Button(action: action) {
             VStack(spacing: gap) {
@@ -200,6 +235,12 @@ struct LeftRailTabs: View {
     @Binding var page: MonitorPage
     let driveActive: Bool
     var onReselect: (() -> Void)? = nil
+    /// Full column width including any safe-area gutter. On the 画面 page this equals the
+    /// right rail's outer width so the preview is symmetric; the 媒体/设置 pages pass the same
+    /// width so switching pages never changes the rail's width or tab position.
+    var outerWidth: CGFloat? = nil
+    /// Leading safe-area gutter the interactive tabs must clear (iPhone notch / Island).
+    var leadingInset: CGFloat = 0
     let onDrive: () -> Void
 
     private enum Slot: Identifiable {
@@ -219,6 +260,12 @@ struct LeftRailTabs: View {
         GeometryReader { proxy in
             let w = proxy.size.width
             let h = proxy.size.height
+            let tabWidth = MonitorAdapt.railWidth
+            // iPhone keeps its artboard: tabs sit at the safe-area leading edge. On iPad the
+            // column matches the wider right rail, so centre the tabs inside it.
+            let centerX = MonitorAdapt.isPad
+                ? leadingInset + max(tabWidth / 2, (w - leadingInset) / 2)
+                : leadingInset + tabWidth / 2
             ZStack {
                 ForEach(Array(slots.enumerated()), id: \.element.id) { index, slot in
                     let y = h * (CGFloat(index) + 0.5) / CGFloat(slots.count)
@@ -232,15 +279,15 @@ struct LeftRailTabs: View {
                                 page = p
                             }
                         }
-                        .position(x: w / 2, y: y)
+                        .position(x: centerX, y: y)
                     case .drive:
                         RailTab(title: "连拍", icon: "rectangle.stack", active: driveActive, large: true, width: 50, action: onDrive)
-                            .position(x: w / 2, y: y)
+                            .position(x: centerX, y: y)
                     }
                 }
             }
         }
-        .frame(width: MonitorAdapt.railWidth)
+        .frame(width: outerWidth ?? MonitorAdapt.railWidth)
         .background(MonitorGlass.railSurface.ignoresSafeArea())
         // Distribute over the full screen height (not just the safe-area height) so 画面 / 连拍 /
         // 媒体 / 设置 sit at 12.5 % / 37.5 % / 62.5 % / 87.5 % with equal top and bottom margins.
@@ -468,19 +515,19 @@ struct PopupOptionRow: View {
         Button(action: action) {
             HStack(spacing: 4) {
                 Text(title)
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(.system(size: MonitorAdapt.font(15), weight: .semibold))
                     .foregroundColor(enabled ? .white : .white.opacity(0.35))
                     .lineLimit(1).minimumScaleFactor(0.7)
                 if let detail {
                     Text(detail)
-                        .font(.system(size: 11, weight: .semibold)).monospacedDigit()
+                        .font(.system(size: MonitorAdapt.font(11), weight: .semibold)).monospacedDigit()
                         .foregroundColor(enabled ? (on ? .white.opacity(0.92) : .white.opacity(0.68)) : .white.opacity(0.3))
                         .lineLimit(1).minimumScaleFactor(0.7)
                 }
             }
             .padding(.horizontal, 5)
             .frame(maxWidth: .infinity)
-            .frame(height: 42)
+            .frame(height: 42 * MonitorAdapt.scale)
             .background(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(on ? MonitorGlass.popupBlue : (selected ? Color.black.opacity(0.55) : Color.clear))
@@ -512,11 +559,11 @@ struct PopupSliderRow: View {
         VStack(spacing: 1) {
             HStack(spacing: 4) {
                 Text(title)
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .font(.system(size: MonitorAdapt.font(13.5), weight: .semibold))
                     .foregroundColor(.white)
                     .lineLimit(1).minimumScaleFactor(0.75)
                 Text(valueText)
-                    .font(.system(size: 11, weight: .semibold)).monospacedDigit()
+                    .font(.system(size: MonitorAdapt.font(11), weight: .semibold)).monospacedDigit()
                     .foregroundColor(.white.opacity(0.72))
             }
             Slider(value: Binding(get: { value }, set: { onChange($0) }), in: range, step: step) { editing in
