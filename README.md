@@ -183,15 +183,7 @@
 
 ---
 
-## 文档与开发
-
-| 文档 | 内容 |
-| --- | --- |
-| [CHANGE_LOG.md](CHANGE_LOG.md) | 逐轮改动记录、验证证据与尚未验证的项目 |
-| [TASK_PLAN.md](TASK_PLAN.md) | 每一轮的需求清单与完成状态 |
-| [TECHNICAL.md](TECHNICAL.md) | 架构、线程 / USB 传输与渲染实现说明 |
-| [CAMERA_PROTOCOL.md](CAMERA_PROTOCOL.md) | 与尼康机身通信的 PTP 协议笔记 |
-| [UI_DESIGN.md](UI_DESIGN.md) | 界面布局与设计约定 |
+## 开发
 
 代码目录：`Z30Monitor/Core`（PTP 协议与相机控制逻辑）、`Z30Monitor/Rendering`（Metal 渲染）、`Z30Monitor/Transport`（USB / PTP 传输）、`Z30Monitor/UI`（SwiftUI 界面）、`Z30MonitorTests`（Core 离线检查）。
 
