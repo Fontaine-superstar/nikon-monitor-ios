@@ -3665,8 +3665,8 @@ final class MonitorModel: ObservableObject {
             b += [0, 0]
             return b
         }
-        func obj(_ h: UInt32, _ name: String, _ size: UInt32) -> Ptp.ObjectInfo {
-            var d = Ptp.ints([0x0001_0001]) + Ptp.shorts([0x3801, 0]) + Ptp.ints([size]) + [UInt8](repeating: 0, count: 40)
+        func obj(_ h: UInt32, _ name: String) -> Ptp.ObjectInfo {
+            var d = Ptp.ints([0x0001_0001]) + Ptp.shorts([0x3801, 0]) + Ptp.ints([2048]) + [UInt8](repeating: 0, count: 40)
             d += str(name) + str("20261218T000000") + [0, 0]
             return try! Ptp.ObjectInfo(handle: h, d)
         }
@@ -3683,11 +3683,9 @@ final class MonitorModel: ObservableObject {
         mediaStorages = cards; mediaStorageId = cards.first?.id
         mediaNotice = ""
         var list: [Ptp.ObjectInfo] = []
-        let sizes: [UInt32] = [7_864_320, 31_468_742, 8_912_640, 9_437_184,
-                               7_210_496, 8_651_776, 6_907_904, 10_043_392]
         for i in 0..<8 {
             let name = String(format: "Z30_%04d.%@", i + 1, i == 1 ? "NEF" : "JPG")
-            list.append(obj(UInt32(200 + i), name, sizes[i]))
+            list.append(obj(UInt32(200 + i), name))
         }
         mediaItems = list
         mediaThumbnails = Dictionary(uniqueKeysWithValues: mediaItems.map { ($0.handle, img) })
