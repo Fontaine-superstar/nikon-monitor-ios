@@ -19,7 +19,6 @@ struct LandscapeMediaView: View {
                     .frame(minWidth: 150 * MonitorAdapt.scale, idealWidth: 150 * MonitorAdapt.scale, maxWidth: 150 * MonitorAdapt.scale, maxHeight: .infinity, alignment: .topLeading)
                     .layoutPriority(2)
                     .clipped()
-                Divider().overlay(MonitorGlass.border).frame(width: 1)
                 imageArea(top: top, bottom: insets.bottom)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -82,16 +81,18 @@ struct LandscapeMediaView: View {
         .background(alignment: .top) {
             Rectangle().fill(.regularMaterial).frame(width: 150 * MonitorAdapt.scale)
                 .frame(maxHeight: .infinity, alignment: .top)
-                // iPad: the material column starts below the system status bar (time / battery)
-                // instead of running under it; the page background fills the strip above.
-                .padding(.top, MonitorAdapt.isPad ? max(top, MonitorAdapt.windowTopInset) : 0)
+                // The lane's backdrop runs from the top of the page down to the physical bottom,
+                // exactly like the rail. The root TopBoundaryStrip paints the status-bar band on
+                // top of it, so the material never leaves a dark gap above the 卡槽选择 column.
                 .padding(.bottom, -bottom)
                 .ignoresSafeArea(edges: .bottom)
         }
+        // Single column separator: one hairline at the column's trailing edge. Earlier this
+        // overlay coexisted with a Divider() in the HStack, which produced two parallel 1 pt
+        // lines (the operator reported seeing two vertical lines).
         .overlay(alignment: .trailing) {
             Rectangle().fill(MonitorGlass.border).frame(width: 1).frame(maxHeight: .infinity)
                 .ignoresSafeArea(edges: .bottom)
-                .padding(.top, MonitorAdapt.isPad ? max(top, MonitorAdapt.windowTopInset) : 0)
         }
     }
 
