@@ -125,6 +125,7 @@ struct LandscapeMonitorView: View {
                 if args.contains("-debugPanelAssist") { panel = .assist }
                 if args.contains("-debugPanelFlash") { panel = .flash }
                 if args.contains("-debugPanelFocus") { panel = .focus }
+                if args.contains("-debugPanelLut") { panel = .lut }
                 if args.contains("-debugFocusData") { model.debugSeedFocusFlash() }
                 if args.contains("-debugPhotoExport") { model.photoExportStage = .downloading(retries: 0) }
                 if args.contains("-debugPhotoSaved") { model.debugPhotoSavedBanner() }
